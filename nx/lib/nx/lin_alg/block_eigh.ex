@@ -78,10 +78,10 @@ defmodule Nx.LinAlg.BlockEigh do
   end
 
   defnp m_decompose(matrix, opts) do
-    eps = opts[:eps]
     max_iter = opts[:max_iter]
 
     type = Nx.Type.to_floating(Nx.type(matrix))
+    eps = resolve_eps(opts[:eps], type)
     matrix = Nx.as_type(matrix, type)
     {n, _} = Nx.shape(matrix)
     i_n = n - 1
@@ -149,11 +149,27 @@ defmodule Nx.LinAlg.BlockEigh do
 
     sort_ind = Nx.argsort(Nx.abs(w), direction: :desc)
 
-    w = Nx.take(w, sort_ind) |> approximate_zeros(eps)
-    v = Nx.take(v, sort_ind, axis: 1) |> approximate_zeros(eps)
+    w = Nx.take(w, sort_ind)
+    v = Nx.take(v, sort_ind, axis: 1)
+
+    # Eigenvector columns have unit norm, so their entries are compared with eps
+    # directly. Eigenvalues are compared relative to the largest one.
+    w = approximate_zeros(w, eps * Nx.reduce_max(Nx.abs(w)))
+    v = approximate_zeros(v, eps)
 
     {w, v}
   end
+
+  # By default the iteration runs until the off-diagonal norm is at the
+  # rounding level of the input type.
+  deftransformp resolve_eps(nil, type) do
+    type
+    |> Nx.Type.to_real()
+    |> Nx.Constants.epsilon(backend: Nx.BinaryBackend)
+    |> Nx.to_number()
+  end
+
+  deftransformp resolve_eps(eps, _type), do: eps
 
   deftransformp calculate_mid(i_n) do
     Range.size(0..i_n//2)

@@ -852,6 +852,28 @@ defmodule Nx.LinAlgTest do
       assert_all_close(evals, evals_test, atol: 1.0e-10, rtol: 1.0e-10)
       assert_all_close(Nx.dot(a, evecs), Nx.multiply(evecs, evals), atol: 1.0e-10, rtol: 1.0e-10)
     end
+
+    test "reaches the precision of the input type with the default eps" do
+      key = Nx.Random.key(:rand.uniform(2_000_000_000))
+      {base, _key} = Nx.Random.normal(key, shape: {12, 12}, type: :f64)
+      {q, _} = Nx.LinAlg.qr(base)
+
+      evals_test = Nx.linspace(12.0, 1.0, n: 12, type: :f64)
+      a = q |> Nx.multiply(evals_test) |> Nx.dot(Nx.transpose(q))
+
+      {evals, evecs} = Nx.LinAlg.eigh(a)
+
+      assert_all_close(evals, evals_test, atol: 1.0e-10, rtol: 1.0e-10)
+      assert_all_close(Nx.dot(a, evecs), Nx.multiply(evecs, evals), atol: 1.0e-10, rtol: 1.0e-10)
+    end
+
+    test "does not zero eigenvalues that are small only in absolute terms" do
+      a = Nx.tensor([[2.0e-5, 1.0e-5], [1.0e-5, 2.0e-5]])
+
+      {evals, _evecs} = Nx.LinAlg.eigh(a)
+
+      assert_all_close(evals, Nx.tensor([3.0e-5, 1.0e-5]), atol: 1.0e-10, rtol: 1.0e-5)
+    end
   end
 
   describe "svd" do

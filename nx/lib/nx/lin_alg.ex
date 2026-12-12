@@ -1298,8 +1298,10 @@ defmodule Nx.LinAlg do
     * `:max_iter` - `integer`. Defaults to `1_000`
       Number of maximum iterations before stopping the decomposition
 
-    * `:eps` - `float`. Defaults to 1.0e-4
-      Tolerance applied during the decomposition
+    * `:eps` - `float`. Defaults to the machine epsilon of the input type.
+      Relative tolerance on the off-diagonal norm during the decomposition.
+      Eigenvector entries and eigenvalues (relative to the largest one)
+      below this value are set to zero
 
   Note not all options apply to all backends, as backends may have
   specific optimizations that render these mechanisms unnecessary.
@@ -1394,7 +1396,7 @@ defmodule Nx.LinAlg do
       ** (ArgumentError) tensor must be a square matrix or a batch of square matrices, got shape: {2, 3}
   """
   def eigh(tensor, opts \\ []) do
-    opts = keyword!(opts, max_iter: 1_000, eps: 1.0e-4)
+    opts = keyword!(opts, max_iter: 1_000, eps: nil)
     _ = opts[:max_iter] || raise ArgumentError, "missing option :max_iter"
 
     %T{vectorized_axes: vectorized_axes} = tensor = Nx.to_tensor(tensor)
