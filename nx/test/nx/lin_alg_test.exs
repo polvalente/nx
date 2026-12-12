@@ -699,12 +699,10 @@ defmodule Nx.LinAlgTest do
       assert {eigenvals, eigenvecs} = Nx.LinAlg.eigh(t, max_iter: 10_000)
 
       # Eigenvalues
-      assert eigenvals ==
-               Nx.tensor([
-                 Complex.new(-5, 0),
-                 Complex.new(3, 0),
-                 Complex.new(0.9999998807907104, 0)
-               ])
+      assert_all_close(
+        eigenvals,
+        Nx.tensor([Complex.new(-5, 0), Complex.new(3, 0), Complex.new(1, 0)])
+      )
 
       # Eigenvectors
       assert_all_close(
@@ -865,6 +863,36 @@ defmodule Nx.LinAlgTest do
 
       assert_all_close(evals, evals_test, atol: 1.0e-10, rtol: 1.0e-10)
       assert_all_close(Nx.dot(a, evecs), Nx.multiply(evecs, evals), atol: 1.0e-10, rtol: 1.0e-10)
+    end
+
+    test "keeps the eigenvectors orthonormal for larger matrices" do
+      key = Nx.Random.key(:rand.uniform(2_000_000_000))
+      {base, _key} = Nx.Random.normal(key, shape: {2, 32, 32})
+      a = Nx.divide(Nx.add(base, Nx.transpose(base, axes: [0, 2, 1])), 2)
+
+      {_evals, evecs} = Nx.LinAlg.eigh(a)
+
+      gram = Nx.dot(Nx.LinAlg.adjoint(evecs), [2], [0], evecs, [1], [0])
+      assert_all_close(gram, Nx.broadcast(Nx.eye(32), {2, 32, 32}), atol: 1.0e-6, rtol: 0.0)
+    end
+
+    test "keeps the eigenvectors orthonormal when eigenvalues are close" do
+      key = Nx.Random.key(:rand.uniform(2_000_000_000))
+      {base, _key} = Nx.Random.uniform(key, shape: {8, 4, 4})
+      {q, _} = Nx.LinAlg.qr(base)
+
+      evals_test = Nx.tensor([10.0, 1.0, 1.00005, 1.0002])
+
+      a =
+        q
+        |> Nx.LinAlg.adjoint()
+        |> Nx.multiply(evals_test)
+        |> Nx.dot([2], [0], q, [1], [0])
+
+      {_evals, evecs} = Nx.LinAlg.eigh(a)
+
+      gram = Nx.dot(Nx.LinAlg.adjoint(evecs), [2], [0], evecs, [1], [0])
+      assert_all_close(gram, Nx.broadcast(Nx.eye(4), {8, 4, 4}), atol: 1.0e-6, rtol: 0.0)
     end
 
     test "does not zero eigenvalues that are small only in absolute terms" do

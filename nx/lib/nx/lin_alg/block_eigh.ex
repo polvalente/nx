@@ -147,6 +147,8 @@ defmodule Nx.LinAlg.BlockEigh do
         {w, v}
       end
 
+    {w, v} = refine(matrix, w, v)
+
     sort_ind = Nx.argsort(Nx.abs(w), direction: :desc)
 
     w = Nx.take(w, sort_ind)
@@ -170,6 +172,70 @@ defmodule Nx.LinAlg.BlockEigh do
   end
 
   deftransformp resolve_eps(eps, _type), do: eps
+
+  # One refinement step for the eigenpairs of the Hermitian matrix, after
+  # Ogita and Aishima, "Iterative refinement for symmetric eigenvalue
+  # decomposition", Japan J. Indust. Appl. Math. 35 (2018).
+  #
+  # The Jacobi rotations accumulate rounding error in the eigenvectors, and
+  # the error grows with the matrix size. With R = I - VᴴV and S = VᴴAV, the
+  # step updates V <- V (I + E) and takes the eigenvalues from the diagonal of S.
+  # It uses only matrix products, so it costs a fixed number of products on top
+  # of the sweeps and runs well on accelerators.
+  #
+  # For a pair of eigenvalues closer than the gap threshold, E is R / 2. This is
+  # a Newton-Schulz step: it restores orthogonality without dividing rounding
+  # error by a small gap. The refinement skips 16-bit types, where it
+  # cannot be told apart from rounding.
+  deftransformp refine(matrix, w, v) do
+    case Nx.Type.to_real(Nx.type(v)) do
+      {_, bits} when bits >= 32 -> refine_pairs(matrix, w, v)
+      _ -> {w, v}
+    end
+  end
+
+  defnp refine_pairs(matrix, w, v) do
+    vh = Nx.LinAlg.adjoint(v)
+    eye = Nx.eye(Nx.shape(v), type: Nx.type(v))
+
+    # Computed products are only Hermitian up to rounding. The update relies on
+    # the symmetry, so it is imposed here.
+    r = hermitian_part(eye - Nx.dot(vh, v))
+    s = hermitian_part(Nx.dot(vh, Nx.dot(matrix, v)))
+
+    r_diag = r |> Nx.take_diagonal() |> Nx.real()
+    s_diag = s |> Nx.take_diagonal() |> Nx.real()
+    lambda = s_diag / (1 - r_diag)
+
+    # Gaps below the threshold count as clusters. The threshold has to exceed
+    # sqrt(eps) * ||A||: a gap smaller than that turns rounding error in S
+    # into a first-order change of V.
+    sqrt_eps = Nx.sqrt(Nx.Constants.epsilon(Nx.type(lambda)))
+    off_diagonal_norm = frobenius_norm(s - s * eye)
+
+    threshold =
+      Nx.max(
+        2 * (off_diagonal_norm + frobenius_norm(matrix) * frobenius_norm(r)),
+        sqrt_eps * frobenius_norm(matrix)
+      )
+
+    lambda_row = Nx.new_axis(lambda, 0)
+    gap = lambda_row - Nx.new_axis(lambda, 1)
+    separated = Nx.abs(gap) > threshold
+    safe_gap = Nx.select(separated, gap, 1)
+
+    e_separated = (s + lambda_row * r) / safe_gap
+    e = Nx.select(separated, e_separated, r / 2)
+    e = Nx.select(eye == 1, r / 2, e)
+
+    {Nx.as_type(lambda, Nx.type(w)), v + Nx.dot(v, e)}
+  end
+
+  defnp hermitian_part(matrix), do: (matrix + Nx.LinAlg.adjoint(matrix)) / 2
+
+  defnp frobenius_norm(matrix) do
+    matrix |> Nx.abs() |> Nx.pow(2) |> Nx.sum() |> Nx.sqrt()
+  end
 
   deftransformp calculate_mid(i_n) do
     Range.size(0..i_n//2)
