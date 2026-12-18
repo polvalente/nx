@@ -109,7 +109,8 @@ defmodule Nx.Defn.Kernel do
   and expanded in order to build their expressions. This means that,
   **if you attempt to raise in any clause, then it will always raise**.
   You can only `raise` in limited situations inside `defn`, see
-  `raise/2` for more information.
+  `raise/2`. To raise at runtime from a tensor predicate, see
+  `runtime_raise/1`.
   """
   defmacro cond(opts), do: special_form!([opts])
 
@@ -194,7 +195,7 @@ defmodule Nx.Defn.Kernel do
 
   The given expression is transformed with `fun` before printing.
 
-  This function is implemented on top of `hook/3` and therefore
+  This function is implemented on top of `io_call/3` and therefore
   has the following restrictions:
 
     * It can only inspect tensors and `Nx.Container`
@@ -230,9 +231,7 @@ defmodule Nx.Defn.Kernel do
 
   """
   def print_value(expr, fun, opts) when Kernel.and(is_function(fun, 1), is_list(opts)) do
-    token = create_token()
-    {token, _} = hook_token(token, fun.(expr), &IO.inspect(&1, opts))
-    attach_token(token, expr)
+    Nx.io_call(expr, fn t -> IO.inspect(fun.(t), opts) end)
   end
 
   @doc """
@@ -258,6 +257,11 @@ defmodule Nx.Defn.Kernel do
   current gradient. It must return a list of arguments and their
   updated gradient to continue applying `grad` on.
 
+  `fun` may also take two arguments. It then receives the value of
+  `expr` first and the current gradient second. When `expr` is the
+  output of a block, this is the output the backend computed, which
+  can differ from the one the fallback computes.
+
   ## Examples
 
   For example, if the gradient of `cos(t)` were to be
@@ -270,7 +274,8 @@ defmodule Nx.Defn.Kernel do
       end
 
   """
-  def custom_grad(expr, inputs, fun) when Kernel.and(is_list(inputs), is_function(fun, 1)) do
+  def custom_grad(expr, inputs, fun)
+      when Kernel.and(is_list(inputs), Kernel.or(is_function(fun, 1), is_function(fun, 2))) do
     Nx.Defn.Expr.metadata(expr, %{custom_grad: {inputs, fun}, inspect: :custom_grad})
   end
 
@@ -993,7 +998,8 @@ defmodule Nx.Defn.Kernel do
   and expanded in order to build their expressions. This means that,
   **if you attempt to raise in any clause, then it will always raise**.
   You can only `raise` in limited situations inside `defn`, see
-  `raise/2` for more information.
+  `raise/2`. To raise at runtime from a tensor predicate, see
+  `runtime_raise/1`.
   """
   defmacro if(pred, do_else)
 
@@ -1315,43 +1321,44 @@ defmodule Nx.Defn.Kernel do
   end
 
   @doc """
-  Shortcut for `hook/3`.
+  Shortcut for `io_call/3`.
   """
-  def hook(expr, name_or_function)
+  def io_call(expr, name_or_function)
 
-  def hook(expr, name) when is_atom(name),
-    do: unguarded_hook(expr, name, nil)
+  def io_call(expr, name) when is_atom(name),
+    do: Nx.io_call(expr, name)
 
-  def hook(expr, function) when is_function(function, 1),
-    do: unguarded_hook(expr, random_hook_name(), function)
+  def io_call(expr, function) when is_function(function, 1),
+    do: Nx.io_call(expr, function)
 
   @doc """
-  Defines a hook.
+  Defines an io_call.
 
-  Hooks are a mechanism to execute an anonymous function for
-  side-effects with runtime tensor values.
+  Io calls are a mechanism to execute an anonymous function for
+  side-effects with runtime tensor values. The data is passed through
+  unchanged.
 
   Let's see an example:
 
-      defmodule Hooks do
+      defmodule IoCalls do
         import Nx.Defn
 
         defn add_and_mult(a, b) do
-          add = hook(a + b, fn tensor -> IO.inspect({:add, tensor}) end)
-          mult = hook(a * b, fn tensor -> IO.inspect({:mult, tensor}) end)
+          add = io_call(a + b, fn tensor -> IO.inspect({:add, tensor}) end)
+          mult = io_call(a * b, fn tensor -> IO.inspect({:mult, tensor}) end)
           {add, mult}
         end
       end
 
-  Note a hook can only access the variables passed as arguments
-  to the hook. It cannot access any other variable defined in
-  `defn` outside of the hook.
+  Note an io_call can only access the variables passed as arguments
+  to the io_call. It cannot access any other variable defined in
+  `defn` outside of the io_call.
 
-  The `defn` above defines two hooks, one is called with the
+  The `defn` above defines two io_calls, one is called with the
   value of `a + b` and another with `a * b`. Once you invoke
   the function above, you should see this printed:
 
-      Hooks.add_and_mult(2, 3)
+      IoCalls.add_and_mult(2, 3)
       {:add, #Nx.Tensor<
          s32
          5
@@ -1361,176 +1368,70 @@ defmodule Nx.Defn.Kernel do
          6
       >}
 
-  In other words, the `hook` function accepts a tensor
+  In other words, the `io_call` function accepts a tensor
   expression as argument and it will invoke a custom
-  function with a tensor value at runtime. `hook` returns
+  function with a tensor value at runtime. `io_call` returns
   the result of the given expression. The expression can
   be any tensor or a `Nx.Container`.
 
-  Note **you must return the result of the `hook` call**.
+  Note **you must return the result of the `io_call` call**.
   For example, the code below won't inspect the `:add`
-  tuple, because the hook is not returned from `defn`:
+  tuple, because the io_call is not returned from `defn`:
 
       defn add_and_mult(a, b) do
-        _add = hook(a + b, fn tensor -> IO.inspect({:add, tensor}) end)
-        mult = hook(a * b, fn tensor -> IO.inspect({:mult, tensor}) end)
+        _add = io_call(a + b, fn tensor -> IO.inspect({:add, tensor}) end)
+        mult = io_call(a * b, fn tensor -> IO.inspect({:mult, tensor}) end)
         mult
       end
 
-  We will learn how to hook into a value that is not part
-  of the result in the "Hooks and tokens" section.
+  ## Named io_calls
 
-  ## Named hooks
-
-  It is possible to give names to the hooks. This allows them
+  It is possible to give names to io_calls. This allows them
   to be defined or overridden by calling `Nx.Defn.jit/2`.
   Let's see an example:
 
-      defmodule Hooks do
+      defmodule IoCalls do
         import Nx.Defn
 
         defn add_and_mult(a, b) do
-          add = hook(a + b, :hooks_add)
-          mult = hook(a * b, :hooks_mult)
+          add = io_call(a + b, :my_app_add)
+          mult = io_call(a * b, :my_app_mult)
           {add, mult}
         end
       end
 
-  Now you can pass the hook as argument as follows:
+  Now you can pass the io_call as argument as follows:
 
       hooks = %{
-        hooks_add: fn tensor ->
+        my_app_add: fn tensor ->
           IO.inspect {:add, tensor}
         end
       }
 
-      fun = Nx.Defn.jit(&Hooks.add_and_mult/2, hooks: hooks)
+      fun = Nx.Defn.jit(&IoCalls.add_and_mult/2, hooks: hooks)
       fun.(Nx.tensor(2), Nx.tensor(3))
 
-  > **Important!** We recommend to prefix your hook names
+  > **Important!** We recommend to prefix your io_call names
   > by the name of your project to avoid conflicts.
 
-  If a named hook is not given, compilers can optimize
+  If a named io_call is not given, compilers can optimize
   that away and not transfer the tensor from the device
   in the first place.
 
-  You can also mix named hooks with callbacks:
+  You can also mix named io_calls with callbacks:
 
       defn add_and_mult(a, b) do
-        add = hook(a + b, :hooks_add, fn tensor -> IO.inspect({:add, tensor}) end)
-        mult = hook(a * b, :hooks_mult, fn tensor -> IO.inspect({:mult, tensor}) end)
+        add = io_call(a + b, :my_app_add, fn tensor -> IO.inspect({:add, tensor}) end)
+        mult = io_call(a * b, :my_app_mult, fn tensor -> IO.inspect({:mult, tensor}) end)
         {add, mult}
       end
 
-  If a hook with the same name is given to `Nx.Defn.jit/2`,
+  If an io_call with the same name is given to `Nx.Defn.jit/2`,
   then it will override the default callback.
 
-  ## Hooks and tokens
-
-  So far, we have always returned the result of the `hook`
-  call. However, what happens if the values we want to
-  hook are not part of the return value, such as below?
-
-      defn add_and_mult(a, b) do
-        _add = hook(a + b, :hooks_add, &IO.inspect({:add, &1}))
-        mult = hook(a * b, :hooks_mult, &IO.inspect({:mult, &1}))
-        mult
-      end
-
-  In such cases, you must use tokens. Tokens are used to
-  create an ordering over hooks, ensuring hooks execute
-  in a certain sequence:
-
-      defn add_and_mult(a, b) do
-        token = create_token()
-        {token, _add} = hook_token(token, a + b, :hooks_add, &IO.inspect({:add, &1}))
-        {token, mult} = hook_token(token, a * b, :hooks_mult, &IO.inspect({:mult, &1}))
-        attach_token(token, mult)
-      end
-
-  The example above creates a token and uses `hook_token/4`
-  to create hooks attached to their respective tokens. By using a token,
-  we guarantee that those hooks will be invoked in the order
-  in which they were defined. Then, at the end of the function,
-  we attach the token (and its associated hooks) to the result `mult`.
-
-  In fact, the `hook/3` function is implemented roughly like this:
-
-      def hook(tensor_expr, name, function) do
-        {token, result} = hook_token(create_token(), tensor_expr, name, function)
-        attach_token(token, result)
-      end
-
-  Note you must attach the token at the end, otherwise the hooks
-  will be "lost", as if they were not defined. This also applies
-  to conditionals and loops. The token must be attached within
-  the branch they are used. For example, this won't work:
-
-      token = create_token()
-
-      {token, result} =
-        if Nx.any(value) do
-          hook_token(token, some_value)
-        else
-          hook_token(token, another_value)
-        end
-
-      attach_token(token, result)
-
-  Instead, you must write:
-
-      token = create_token()
-
-      if Nx.any(value) do
-        {token, result} = hook_token(token, some_value)
-        attach_token(token, result)
-      else
-        {token, result} = hook_token(token, another_value)
-        attach_token(token, result)
-      end
-
   """
-  def hook(expr, name, function) when Kernel.and(is_atom(name), is_function(function, 1)),
-    do: unguarded_hook(expr, name, function)
-
-  defp unguarded_hook(expr, name, function) do
-    {token, result} = Nx.Defn.Expr.add_hook(create_token(), expr, name, function)
-    attach_token(token, result)
-  end
-
-  @doc """
-  Shortcut for `hook_token/4`.
-  """
-  def hook_token(token, expr, name_or_function)
-
-  def hook_token(%Nx.Defn.Token{} = token, expr, name) when is_atom(name),
-    do: Nx.Defn.Expr.add_hook(token, expr, name, nil)
-
-  def hook_token(%Nx.Defn.Token{} = token, expr, function) when is_function(function, 1),
-    do: Nx.Defn.Expr.add_hook(token, expr, random_hook_name(), function)
-
-  @doc """
-  Defines a hook with an existing token. See `hook/3`.
-  """
-  def hook_token(%Nx.Defn.Token{} = token, expr, name, function)
-      when Kernel.and(is_atom(name), is_function(function, 1)),
-      do: Nx.Defn.Expr.add_hook(token, expr, name, function)
-
-  defp random_hook_name(), do: :"hook_#{System.unique_integer([:positive])}"
-
-  @doc """
-  Creates a token for hooks. See `hook/3`.
-  """
-  def create_token do
-    Nx.Defn.Token.new()
-  end
-
-  @doc """
-  Attaches a token to an expression. See `hook/3`.
-  """
-  def attach_token(%Nx.Defn.Token{} = token, expr) do
-    Nx.Defn.Expr.attach_token(token, expr)
-  end
+  def io_call(expr, name, function) when Kernel.and(is_atom(name), is_function(function, 1)),
+    do: Nx.io_call(expr, name, function)
 
   @doc """
   Asserts the keyword list has the given keys.
@@ -1615,12 +1516,51 @@ defmodule Nx.Defn.Kernel do
   convert the `else` branch, it will execute `raise/2`, making it so the code
   above always raises!
 
-  In such cases, there are no alternatives. We can't execute exceptions in the
-  CPU/GPU, so you need to approach the problem under a different perspective.
+  To raise based on runtime tensor values, use `runtime_raise/1`.
   """
   defmacro raise(exception, arguments) do
     quote do
       Elixir.Kernel.raise(unquote(exception), unquote(arguments))
+    end
+  end
+
+  @doc """
+  Raises `message` at runtime when the surrounding branch is selected.
+
+  Unlike `raise/2`, this does not raise while building the numerical
+  expression. It is `io_call/2` with a dummy scalar whose callback
+  raises, so it only fires if that branch is taken. Tensor branches
+  still broadcast with the dummy; tuple and container branches need
+  `io_call/2` on the value itself.
+
+  As with `io_call/2`, you must return the result or the raise may be
+  optimized away. `message` must be a compile-time string. For a custom
+  exception, raise inside `io_call/2`. EXLA currently supports this on
+  host and CUDA clients, but not in sharded computations.
+
+  ## Examples
+
+      defn some_check(a, b) do
+        if a != b do
+          a * b
+        else
+          runtime_raise("expected different tensors")
+        end
+      end
+  """
+  defmacro runtime_raise(message) do
+    __defn__!(:runtime_raise, 1)
+    message = Macro.expand(message, __CALLER__)
+
+    Elixir.Kernel.if is_binary(message) do
+      quote do
+        io_call(Nx.tensor(0), fn _ -> Elixir.Kernel.raise(unquote(message)) end)
+      end
+    else
+      Kernel.raise(
+        ArgumentError,
+        "runtime_raise/1 expects a compile-time string, got: #{Macro.to_string(message)}"
+      )
     end
   end
 

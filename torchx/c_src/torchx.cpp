@@ -7,10 +7,18 @@
 #include <ATen/LegacyBatchedTensorImpl.h>
 #endif
 
+#include "ipc.hpp"
+#include "torchx_cuda.hpp"
 #include "torchx_nif_util.h"
+#include <cstring>
 #include <iostream>
 #include <numeric>
 #include <stdexcept>
+#include <variant>
+
+#ifndef _WIN32
+#include <unistd.h>
+#endif
 
 namespace torchx {
 
@@ -67,6 +75,18 @@ tensor_ok(const torch::Tensor &tensor) {
   return fine::Ok(fine::make_resource<TorchTensor>(tensor));
 }
 
+// Gives the storage of `view`, a view of the tensor in `input`, to the result.
+// Views of floating point tensors keep the tensor they view alive, so the
+// result is detached from it and `input` is taken to leave the result as the
+// only owner of the storage.
+torch::Tensor hand_over(torch::Tensor view,
+                        fine::ResourcePtr<TorchTensor> &input) {
+  torch::Tensor result = view.detach();
+  view = torch::Tensor();
+  input->take();
+  return result;
+}
+
 // Helper for vector of int64 to IntArrayRef conversion
 c10::IntArrayRef vec_to_array_ref(const std::vector<int64_t> &vec) {
   return c10::IntArrayRef(vec);
@@ -114,12 +134,15 @@ from_blob(ErlNifEnv *env, ErlNifBinary blob, std::vector<int64_t> shape,
         "Binary size is too small for the requested shape");
   }
 
-  auto tensor = torch::from_blob(blob.data, vec_to_array_ref(shape),
-                                 torch::device(torch::kCPU).dtype(type));
+  auto options = torch::device(torch::kCPU).dtype(type);
 
   if (device.type() == torch::kCPU) {
-    return tensor_ok(tensor.clone());
+    auto tensor = torch::empty(vec_to_array_ref(shape), options);
+    std::memcpy(tensor.data_ptr(), blob.data, tensor.nbytes());
+    return tensor_ok(tensor);
   } else {
+    auto tensor =
+        torch::from_blob(blob.data, vec_to_array_ref(shape), options);
     return tensor_ok(tensor.to(device));
   }
 }
@@ -237,6 +260,162 @@ fine::Ok<int64_t> nbytes(ErlNifEnv *env,
 FINE_NIF(nbytes, 0);
 
 // ============================================================================
+// Zero-copy device pointer access (Nx.to_pointer / Nx.from_pointer)
+// ============================================================================
+//
+// Modes (mirroring EXLA):
+//   :local     — raw address into the tensor's own storage
+//   :host_ipc  — POSIX shared memory (CPU); original tensor is repointed at shm
+//   :cuda_ipc  — CUDA IPC mem handle
+//
+// Safety: keep the exporting tensor alive while the pointer/handle is in use.
+// Non-contiguous tensors are made contiguous in-place first.
+
+static std::vector<int64_t> tensor_sizes(const torch::Tensor &t) {
+  std::vector<int64_t> shape_vec;
+  shape_vec.reserve(t.dim());
+  for (int64_t dim = 0; dim < t.dim(); dim++) {
+    shape_vec.push_back(t.size(dim));
+  }
+  return shape_vec;
+}
+
+fine::Ok<std::variant<std::tuple<fine::Atom, uint64_t, uint64_t>,
+                      std::tuple<fine::Atom, std::string, uint64_t>>>
+to_pointer(ErlNifEnv *env, fine::ResourcePtr<TorchTensor> tensor_res,
+           fine::Atom pointer_kind, int64_t shm_permissions) {
+  // Materialize a contiguous tensor into the BEAM resource before exporting
+  // data_ptr(). from_blob views do not bump the PyTorch storage refcount, so
+  // the resource must own the buffer the pointer refers to. Idempotent for
+  // already-contiguous tensors (contiguous() returns `self`).
+  {
+    auto &t = get_tensor(tensor_res);
+    if (!t.is_contiguous() || t.storage_offset() != 0) {
+      tensor_res->replace(t.contiguous());
+    }
+  }
+
+  auto &t = get_tensor(tensor_res);
+  uint64_t device_size = static_cast<uint64_t>(t.nbytes());
+  uint64_t ptr = reinterpret_cast<uint64_t>(t.data_ptr());
+
+  if (pointer_kind == "local") {
+    return fine::Ok(std::make_tuple(pointer_kind, ptr, device_size));
+  }
+
+  if (pointer_kind == "host_ipc") {
+#ifdef _WIN32
+    throw std::runtime_error("host IPC is not supported on Windows");
+#else
+    auto handle_name =
+        "torchx:ipc:" + std::to_string(getpid()) + ":" + std::to_string(ptr);
+    auto fd = get_ipc_handle(handle_name.c_str(), device_size,
+                             static_cast<mode_t>(shm_permissions));
+    if (fd == -1) {
+      throw std::runtime_error("unable to get IPC handle");
+    }
+
+    auto ipc_ptr = open_ipc_handle(fd, device_size, /*writable=*/1);
+    if (ipc_ptr == nullptr) {
+      close(fd);
+      throw std::runtime_error("unable to open IPC handle");
+    }
+
+    std::memcpy(ipc_ptr, reinterpret_cast<void *>(ptr), device_size);
+
+    // Repoint the original tensor at the shm mapping so exporter and
+    // importers share the same physical pages (and free the old storage).
+    auto shape_vec = tensor_sizes(t);
+    auto dtype = t.scalar_type();
+    auto deleter = [fd, device_size, handle_name](void *p) {
+      close_ipc_handle(fd, p, handle_name.c_str(), device_size);
+    };
+    t = torch::from_blob(ipc_ptr, vec_to_array_ref(shape_vec), deleter,
+                         torch::TensorOptions().dtype(dtype).device(torch::kCPU));
+
+    return fine::Ok(std::make_tuple(pointer_kind, handle_name, device_size));
+#endif
+  }
+
+  if (pointer_kind == "cuda_ipc") {
+    auto maybe_handle = get_cuda_ipc_handle(ptr);
+    if (!maybe_handle) {
+      throw std::runtime_error("unable to get cuda IPC handle");
+    }
+    return fine::Ok(
+        std::make_tuple(pointer_kind, maybe_handle.value(), device_size));
+  }
+
+  throw std::invalid_argument("unexpected pointer type");
+}
+
+FINE_NIF(to_pointer, 0);
+
+fine::Ok<fine::ResourcePtr<TorchTensor>>
+from_pointer(ErlNifEnv *env, fine::Atom pointer_kind, fine::Term pointer_data,
+             std::vector<int64_t> shape, fine::Atom type_atom,
+             std::tuple<int64_t, int64_t> device_tuple) {
+  auto type = string2type(type_atom.to_string());
+  auto device = tuple_to_device(device_tuple);
+  auto options = torch::TensorOptions().dtype(type).device(device);
+
+  if (pointer_kind == "local") {
+    auto address = fine::decode<uint64_t>(env, pointer_data);
+    void *ptr = reinterpret_cast<void *>(address);
+    auto tensor = torch::from_blob(ptr, vec_to_array_ref(shape),
+                                   /*deleter=*/[](void *) {}, options);
+    return tensor_ok(tensor);
+  }
+
+  if (pointer_kind == "host_ipc") {
+#ifdef _WIN32
+    throw std::runtime_error("host IPC is not supported on Windows");
+#else
+    auto memname = fine::decode<std::string>(env, pointer_data);
+    auto device_size = elem_count(shape) * dtype_sizes[type_atom.to_string()];
+    int writable = 0;
+    auto fd = open_existing_ipc_handle(memname.c_str(), &writable);
+    if (fd == -1) {
+      throw std::runtime_error("unable to get fd for IPC handle");
+    }
+    void *ptr = open_ipc_handle(fd, device_size, writable);
+    if (ptr == nullptr) {
+      close(fd);
+      throw std::runtime_error("unable to get pointer for IPC handle");
+    }
+    auto deleter = [fd, device_size](void *p) {
+      close_imported_ipc_handle(fd, p, device_size);
+    };
+    auto tensor =
+        torch::from_blob(ptr, vec_to_array_ref(shape), deleter, options);
+    return tensor_ok(tensor);
+#endif
+  }
+
+  if (pointer_kind == "cuda_ipc") {
+    auto handle_bin = fine::decode<ErlNifBinary>(env, pointer_data);
+    int device_id = static_cast<int>(std::get<1>(device_tuple));
+    if (device_id < 0) {
+      device_id = 0;
+    }
+    auto maybe_pointer = get_pointer_for_ipc_handle(
+        handle_bin.data, handle_bin.size, device_id);
+    if (!maybe_pointer) {
+      throw std::runtime_error("unable to get pointer for IPC handle");
+    }
+    void *ptr = maybe_pointer.value();
+    auto deleter = [](void *p) { close_cuda_ipc_handle(p); };
+    auto tensor =
+        torch::from_blob(ptr, vec_to_array_ref(shape), deleter, options);
+    return tensor_ok(tensor);
+  }
+
+  throw std::invalid_argument("unexpected pointer type");
+}
+
+REGISTER_TENSOR_NIF(from_pointer);
+
+// ============================================================================
 // Tensor Shape Operations
 // ============================================================================
 
@@ -255,17 +434,29 @@ REGISTER_TENSOR_NIF(split);
 
 fine::Ok<fine::ResourcePtr<TorchTensor>>
 reshape(ErlNifEnv *env, fine::ResourcePtr<TorchTensor> tensor,
-        std::vector<int64_t> shape) {
-  return tensor_ok(torch::reshape(get_tensor(tensor), vec_to_array_ref(shape)));
+        std::vector<int64_t> shape, bool donate) {
+  bool owned = donate && tensor->is_unique();
+  auto result = torch::reshape(get_tensor(tensor), vec_to_array_ref(shape));
+  if (owned) {
+    return tensor_ok(hand_over(std::move(result), tensor));
+  }
+  return tensor_ok(result);
 }
 
 REGISTER_TENSOR_NIF(reshape);
 
 fine::Ok<fine::ResourcePtr<TorchTensor>>
 to_type(ErlNifEnv *env, fine::ResourcePtr<TorchTensor> tensor,
-        fine::Atom type_atom) {
+        fine::Atom type_atom, bool donate) {
   auto type = string2type(type_atom.to_string());
-  return tensor_ok(get_tensor(tensor).toType(type));
+  // Converting to the same type shares the buffer, so a donated input
+  // hands it over instead.
+  bool owned = donate && tensor->is_unique();
+  auto result = get_tensor(tensor).toType(type);
+  if (owned) {
+    return tensor_ok(hand_over(std::move(result), tensor));
+  }
+  return tensor_ok(result);
 }
 
 REGISTER_TENSOR_NIF(to_type);
@@ -285,29 +476,48 @@ REGISTER_TENSOR_NIF(to_device);
 
 std::variant<fine::Ok<fine::ResourcePtr<TorchTensor>>>
 squeeze(ErlNifEnv *env, fine::ResourcePtr<TorchTensor> tensor,
-        std::optional<int64_t> dim) {
-  if (dim.has_value()) {
-    return tensor_ok(torch::squeeze(get_tensor(tensor), dim.value()));
-  } else {
-    return tensor_ok(torch::squeeze(get_tensor(tensor)));
+        std::optional<int64_t> dim, bool donate) {
+  bool owned = donate && tensor->is_unique();
+  auto result = dim.has_value()
+                    ? torch::squeeze(get_tensor(tensor), dim.value())
+                    : torch::squeeze(get_tensor(tensor));
+  if (owned) {
+    return tensor_ok(hand_over(std::move(result), tensor));
   }
+  return tensor_ok(result);
 }
 
 REGISTER_TENSOR_NIF(squeeze);
 
+// nil and true copy. false returns a view of the input. A donated input is
+// not copied, as nothing else reads its buffer.
 fine::Ok<fine::ResourcePtr<TorchTensor>>
 broadcast_to(ErlNifEnv *env, fine::ResourcePtr<TorchTensor> tensor,
-             std::vector<int64_t> shape) {
-  return tensor_ok(
-      torch::broadcast_to(get_tensor(tensor), vec_to_array_ref(shape)).clone());
+             std::vector<int64_t> shape, std::optional<bool> clone,
+             bool donate) {
+  bool owned = donate && tensor->is_unique();
+  auto result =
+      torch::broadcast_to(get_tensor(tensor), vec_to_array_ref(shape));
+  if (owned) {
+    return tensor_ok(hand_over(std::move(result), tensor));
+  }
+  if (!clone || *clone) {
+    result = result.clone();
+  }
+  return tensor_ok(result);
 }
 
 REGISTER_TENSOR_NIF(broadcast_to);
 
 fine::Ok<fine::ResourcePtr<TorchTensor>>
 transpose(ErlNifEnv *env, fine::ResourcePtr<TorchTensor> tensor, int64_t dim0,
-          int64_t dim1) {
-  return tensor_ok(torch::transpose(get_tensor(tensor), dim0, dim1));
+          int64_t dim1, bool donate) {
+  bool owned = donate && tensor->is_unique();
+  auto result = torch::transpose(get_tensor(tensor), dim0, dim1);
+  if (owned) {
+    return tensor_ok(hand_over(std::move(result), tensor));
+  }
+  return tensor_ok(result);
 }
 
 REGISTER_TENSOR_NIF(transpose);
@@ -315,8 +525,9 @@ REGISTER_TENSOR_NIF(transpose);
 fine::Ok<fine::ResourcePtr<TorchTensor>>
 slice(ErlNifEnv *env, fine::ResourcePtr<TorchTensor> input,
       std::vector<int64_t> starts, std::vector<int64_t> lengths,
-      std::vector<int64_t> strides) {
+      std::vector<int64_t> strides, bool donate) {
 
+  bool owned = donate && input->is_unique();
   torch::Tensor result = get_tensor(input);
   auto shape = result.sizes();
 
@@ -329,7 +540,11 @@ slice(ErlNifEnv *env, fine::ResourcePtr<TorchTensor> input,
     result = result.slice(dim, start, end, stride);
   }
 
-  // Clone the result to ensure memory ownership
+  // Clone the result to ensure memory ownership, unless the input is donated
+  // and the result can keep its buffer.
+  if (owned) {
+    return tensor_ok(hand_over(std::move(result), input));
+  }
   return tensor_ok(result.clone());
 }
 
@@ -359,7 +574,8 @@ REGISTER_TENSOR_NIF(gather);
 fine::Ok<fine::ResourcePtr<TorchTensor>>
 index_put(ErlNifEnv *env, fine::ResourcePtr<TorchTensor> input,
           std::vector<fine::ResourcePtr<TorchTensor>> indices,
-          fine::ResourcePtr<TorchTensor> values, bool accumulate) {
+          fine::ResourcePtr<TorchTensor> values, bool accumulate,
+          bool donate) {
   TORCH_CATCH_ERROR(
       [&]() {
         c10::List<std::optional<at::Tensor>> torch_indices;
@@ -367,7 +583,10 @@ index_put(ErlNifEnv *env, fine::ResourcePtr<TorchTensor> input,
           torch_indices.push_back(get_tensor(idx));
         }
 
-        torch::Tensor result = get_tensor(input).clone();
+        bool in_place = donate && input->is_writable() &&
+                        !get_tensor(values).is_alias_of(get_tensor(input));
+        torch::Tensor result =
+            in_place ? input->take() : get_tensor(input).clone();
         result.index_put_(torch_indices, get_tensor(values), accumulate);
         return tensor_ok(result);
       }(),
@@ -419,17 +638,25 @@ REGISTER_TENSOR_NIF(flip);
 
 fine::Ok<fine::ResourcePtr<TorchTensor>>
 unfold(ErlNifEnv *env, fine::ResourcePtr<TorchTensor> input, int64_t dim,
-       int64_t size, int64_t step) {
-  return tensor_ok(get_tensor(input).unfold(dim, size, step));
+       int64_t size, int64_t step, bool donate) {
+  bool owned = donate && input->is_unique();
+  auto result = get_tensor(input).unfold(dim, size, step);
+  if (owned) {
+    return tensor_ok(hand_over(std::move(result), input));
+  }
+  return tensor_ok(result);
 }
 
 REGISTER_TENSOR_NIF(unfold);
 
 fine::Ok<fine::ResourcePtr<TorchTensor>>
 put(ErlNifEnv *env, fine::ResourcePtr<TorchTensor> input,
-    std::vector<int64_t> indices, fine::ResourcePtr<TorchTensor> source) {
+    std::vector<int64_t> indices, fine::ResourcePtr<TorchTensor> source,
+    bool donate) {
 
-  torch::Tensor output = get_tensor(input).clone();
+  bool in_place = donate && input->is_writable() &&
+                  !get_tensor(source).is_alias_of(get_tensor(input));
+  torch::Tensor output = in_place ? input->take() : get_tensor(input).clone();
   torch::Tensor destination = output;
 
   auto source_shape = get_tensor(source).sizes();
@@ -450,8 +677,13 @@ REGISTER_TENSOR_NIF(put);
 
 fine::Ok<fine::ResourcePtr<TorchTensor>>
 permute(ErlNifEnv *env, fine::ResourcePtr<TorchTensor> input,
-        std::vector<int64_t> permutation) {
-  return tensor_ok(get_tensor(input).permute(vec_to_array_ref(permutation)));
+        std::vector<int64_t> permutation, bool donate) {
+  bool owned = donate && input->is_unique();
+  auto result = get_tensor(input).permute(vec_to_array_ref(permutation));
+  if (owned) {
+    return tensor_ok(hand_over(std::move(result), input));
+  }
+  return tensor_ok(result);
 }
 
 REGISTER_TENSOR_NIF(permute);
@@ -578,11 +810,6 @@ REGISTER_TENSOR_NIF(full);
   }                                                                            \
   REGISTER_TENSOR_NIF(NAME)
 
-BINARY_OP(bitwise_and, bitwise_and);
-BINARY_OP(bitwise_or, bitwise_or);
-BINARY_OP(bitwise_xor, bitwise_xor);
-BINARY_OP(left_shift, __lshift__);
-BINARY_OP(right_shift, __rshift__);
 BINARY_OP(equal, eq);
 BINARY_OP(not_equal, not_equal);
 BINARY_OP(greater, greater);
@@ -592,18 +819,75 @@ BINARY_OP(less_equal, less_equal);
 BINARY_OP(logical_and, logical_and);
 BINARY_OP(logical_or, logical_or);
 BINARY_OP(logical_xor, logical_xor);
-BINARY_OP(add, add);
-BINARY_OP(subtract, subtract);
-BINARY_OP(divide, divide);
-BINARY_OP(remainder, remainder);
-BINARY_OP(quotient, floor_divide);
-BINARY_OP(multiply, multiply);
-BINARY_OP(pow, pow);
-BINARY_OP(atan2, atan2);
-BINARY_OP(min, min);
-BINARY_OP(max, max);
-BINARY_OP(fmod, fmod);
 
+// Whether `a` can hold the result of `a OP b`: its buffer is not shared, and
+// the result has the type and shape of `a`. Ops that return floats for
+// integer inputs pass floating_only.
+bool can_write_binary(fine::ResourcePtr<TorchTensor> &a,
+                      const torch::Tensor &rhs, bool floating_only) {
+  if (!a->is_writable()) {
+    return false;
+  }
+  const torch::Tensor &lhs = a->tensor();
+  if (rhs.is_alias_of(lhs)) {
+    return false;
+  }
+  if (floating_only && !(lhs.is_floating_point() || lhs.is_complex())) {
+    return false;
+  }
+  return at::result_type(lhs, rhs) == lhs.scalar_type() &&
+         c10::IntArrayRef(at::infer_size(lhs.sizes(), rhs.sizes())) ==
+             lhs.sizes();
+}
+
+// Binary op that writes into `a` when `donate` is set and `a` can hold the
+// result. Otherwise it allocates a new result.
+#define BINARY_OP_INPLACE(NAME, TORCH_OP, INPLACE_EXPR, FLOATING_ONLY)         \
+  fine::Ok<fine::ResourcePtr<TorchTensor>> NAME(                               \
+      ErlNifEnv *env, fine::ResourcePtr<TorchTensor> a,                        \
+      fine::ResourcePtr<TorchTensor> b, bool donate) {                         \
+    torch::Tensor &lhs = get_tensor(a);                                        \
+    const torch::Tensor &rhs = get_tensor(b);                                  \
+    if (donate && can_write_binary(a, rhs, FLOATING_ONLY)) {                   \
+      INPLACE_EXPR;                                                            \
+      return tensor_ok(a->take());                                             \
+    }                                                                          \
+    return tensor_ok(torch::TORCH_OP(lhs, rhs));                               \
+  }                                                                            \
+  REGISTER_TENSOR_NIF(NAME)
+
+BINARY_OP_INPLACE(bitwise_and, bitwise_and,
+                    torch::bitwise_and_out(lhs, lhs, rhs),
+                    false);
+BINARY_OP_INPLACE(bitwise_or, bitwise_or,
+                    torch::bitwise_or_out(lhs, lhs, rhs),
+                    false);
+BINARY_OP_INPLACE(bitwise_xor, bitwise_xor,
+                    torch::bitwise_xor_out(lhs, lhs, rhs),
+                    false);
+BINARY_OP_INPLACE(left_shift, __lshift__, lhs.__ilshift__(rhs), false);
+BINARY_OP_INPLACE(right_shift, __rshift__, lhs.__irshift__(rhs), false);
+BINARY_OP_INPLACE(add, add, torch::add_out(lhs, lhs, rhs), false);
+BINARY_OP_INPLACE(subtract, subtract,
+                    torch::subtract_out(lhs, lhs, rhs),
+                    false);
+BINARY_OP_INPLACE(divide, divide, torch::divide_out(lhs, lhs, rhs), true);
+BINARY_OP_INPLACE(remainder, remainder,
+                    torch::remainder_out(lhs, lhs, rhs),
+                    false);
+BINARY_OP_INPLACE(quotient, floor_divide,
+                    torch::floor_divide_out(lhs, lhs, rhs),
+                    false);
+BINARY_OP_INPLACE(multiply, multiply,
+                    torch::multiply_out(lhs, lhs, rhs),
+                    false);
+BINARY_OP_INPLACE(pow, pow, torch::pow_out(lhs, lhs, rhs), false);
+BINARY_OP_INPLACE(atan2, atan2, torch::atan2_out(lhs, lhs, rhs), true);
+BINARY_OP_INPLACE(min, min, torch::minimum_out(lhs, lhs, rhs), false);
+BINARY_OP_INPLACE(max, max, torch::maximum_out(lhs, lhs, rhs), false);
+BINARY_OP_INPLACE(fmod, fmod, torch::fmod_out(lhs, lhs, rhs), false);
+
+#undef BINARY_OP_INPLACE
 #undef BINARY_OP
 
 // ============================================================================
@@ -617,36 +901,58 @@ BINARY_OP(fmod, fmod);
   }                                                                            \
   REGISTER_TENSOR_NIF(NAME)
 
-UNARY_OP(abs, abs);
-UNARY_OP(ceil, ceil);
-UNARY_OP(floor, floor);
-UNARY_OP(negate, neg);
-UNARY_OP(round, round);
-UNARY_OP(sign, sign);
-UNARY_OP(exp, exp);
-UNARY_OP(expm1, expm1);
-UNARY_OP(sqrt, sqrt);
-UNARY_OP(rsqrt, rsqrt);
-UNARY_OP(log, log);
-UNARY_OP(log1p, log1p);
-UNARY_OP(bitwise_not, bitwise_not);
 UNARY_OP(logical_not, logical_not);
-UNARY_OP(sigmoid, sigmoid);
-UNARY_OP(sin, sin);
-UNARY_OP(asin, asin);
-UNARY_OP(sinh, sinh);
-UNARY_OP(asinh, asinh);
-UNARY_OP(cos, cos);
-UNARY_OP(acos, acos);
-UNARY_OP(cosh, cosh);
-UNARY_OP(acosh, acosh);
-UNARY_OP(tan, tan);
-UNARY_OP(atan, atan);
-UNARY_OP(tanh, tanh);
-UNARY_OP(atanh, atanh);
-UNARY_OP(erf, erf);
-UNARY_OP(erfc, erfc);
-UNARY_OP(erf_inv, erfinv);
+
+// Unary op that writes into `a` when `donate` is set, `a` is not shared and
+// the in-place version keeps the type of `a` (CONDITION, written in terms of
+// `t`). Otherwise it allocates a new result.
+#define UNARY_OP_INPLACE(NAME, TORCH_OP, INPLACE_OP, CONDITION)                \
+  fine::Ok<fine::ResourcePtr<TorchTensor>> NAME(                               \
+      ErlNifEnv *env, fine::ResourcePtr<TorchTensor> a, bool donate) {         \
+    torch::Tensor &t = get_tensor(a);                                          \
+    if (donate && a->is_writable() && (CONDITION)) {                           \
+      t.INPLACE_OP();                                                          \
+      return tensor_ok(a->take());                                             \
+    }                                                                          \
+    return tensor_ok(torch::TORCH_OP(t));                                      \
+  }                                                                            \
+  REGISTER_TENSOR_NIF(NAME)
+
+#define FLOATING_OR_COMPLEX (t.is_floating_point() || t.is_complex())
+
+UNARY_OP_INPLACE(abs, abs, abs_, !t.is_complex());
+UNARY_OP_INPLACE(ceil, ceil, ceil_, t.is_floating_point());
+UNARY_OP_INPLACE(floor, floor, floor_, t.is_floating_point());
+UNARY_OP_INPLACE(negate, neg, neg_, true);
+UNARY_OP_INPLACE(round, round, round_, t.is_floating_point());
+UNARY_OP_INPLACE(sign, sign, sign_,
+                 !t.is_complex() && t.scalar_type() != torch::kBool);
+UNARY_OP_INPLACE(exp, exp, exp_, FLOATING_OR_COMPLEX);
+UNARY_OP_INPLACE(expm1, expm1, expm1_, FLOATING_OR_COMPLEX);
+UNARY_OP_INPLACE(sqrt, sqrt, sqrt_, FLOATING_OR_COMPLEX);
+UNARY_OP_INPLACE(rsqrt, rsqrt, rsqrt_, FLOATING_OR_COMPLEX);
+UNARY_OP_INPLACE(log, log, log_, FLOATING_OR_COMPLEX);
+UNARY_OP_INPLACE(log1p, log1p, log1p_, FLOATING_OR_COMPLEX);
+UNARY_OP_INPLACE(bitwise_not, bitwise_not, bitwise_not_, true);
+UNARY_OP_INPLACE(sigmoid, sigmoid, sigmoid_, FLOATING_OR_COMPLEX);
+UNARY_OP_INPLACE(sin, sin, sin_, FLOATING_OR_COMPLEX);
+UNARY_OP_INPLACE(asin, asin, asin_, FLOATING_OR_COMPLEX);
+UNARY_OP_INPLACE(sinh, sinh, sinh_, FLOATING_OR_COMPLEX);
+UNARY_OP_INPLACE(asinh, asinh, asinh_, FLOATING_OR_COMPLEX);
+UNARY_OP_INPLACE(cos, cos, cos_, FLOATING_OR_COMPLEX);
+UNARY_OP_INPLACE(acos, acos, acos_, FLOATING_OR_COMPLEX);
+UNARY_OP_INPLACE(cosh, cosh, cosh_, FLOATING_OR_COMPLEX);
+UNARY_OP_INPLACE(acosh, acosh, acosh_, FLOATING_OR_COMPLEX);
+UNARY_OP_INPLACE(tan, tan, tan_, FLOATING_OR_COMPLEX);
+UNARY_OP_INPLACE(atan, atan, atan_, FLOATING_OR_COMPLEX);
+UNARY_OP_INPLACE(tanh, tanh, tanh_, FLOATING_OR_COMPLEX);
+UNARY_OP_INPLACE(atanh, atanh, atanh_, FLOATING_OR_COMPLEX);
+UNARY_OP_INPLACE(erf, erf, erf_, t.is_floating_point());
+UNARY_OP_INPLACE(erfc, erfc, erfc_, t.is_floating_point());
+UNARY_OP_INPLACE(erf_inv, erfinv, erfinv_, t.is_floating_point());
+
+#undef FLOATING_OR_COMPLEX
+#undef UNARY_OP_INPLACE
 // cbrt is not in torch namespace, needs custom implementation
 fine::Ok<fine::ResourcePtr<TorchTensor>>
 cbrt(ErlNifEnv *env, fine::ResourcePtr<TorchTensor> tensor) {
@@ -661,10 +967,27 @@ cbrt(ErlNifEnv *env, fine::ResourcePtr<TorchTensor> tensor) {
 REGISTER_TENSOR_NIF(cbrt);
 UNARY_OP(is_nan, isnan);
 UNARY_OP(is_infinity, isinf);
-UNARY_OP(view_as_real, view_as_real);
-// conjugate needs special handling - conj() returns a view, must clone
+
 fine::Ok<fine::ResourcePtr<TorchTensor>>
-conjugate(ErlNifEnv *env, fine::ResourcePtr<TorchTensor> a) {
+view_as_real(ErlNifEnv *env, fine::ResourcePtr<TorchTensor> a, bool donate) {
+  bool owned = donate && a->is_unique();
+  auto result = torch::view_as_real(get_tensor(a));
+  if (owned) {
+    return tensor_ok(hand_over(std::move(result), a));
+  }
+  return tensor_ok(result);
+}
+
+REGISTER_TENSOR_NIF(view_as_real);
+
+// conjugate needs special handling - conj() returns a view, must clone. A
+// donated input is conjugated in place instead.
+fine::Ok<fine::ResourcePtr<TorchTensor>>
+conjugate(ErlNifEnv *env, fine::ResourcePtr<TorchTensor> a, bool donate) {
+  if (donate && a->is_writable()) {
+    get_tensor(a).conj_physical_();
+    return tensor_ok(a->take());
+  }
   at::Tensor conjugated = get_tensor(a).conj();
   return tensor_ok(conjugated.clone(conjugated.suggest_memory_format()));
 }
@@ -713,7 +1036,7 @@ tensordot(ErlNifEnv *env, fine::ResourcePtr<TorchTensor> a,
     if (!impl) {
       throw std::runtime_error("unable to get tensordot result");
     }
-    result = torch::clone(impl->value());
+    result = impl->value();
   } else {
     result =
         torch::tensordot(get_tensor(a), get_tensor(b), vec_to_array_ref(axes_a),
@@ -746,7 +1069,15 @@ REGISTER_TENSOR_NIF(pad);
 
 fine::Ok<fine::ResourcePtr<TorchTensor>>
 triangular_solve(ErlNifEnv *env, fine::ResourcePtr<TorchTensor> a,
-                 fine::ResourcePtr<TorchTensor> b, bool transpose, bool upper) {
+                 fine::ResourcePtr<TorchTensor> b, bool transpose, bool upper,
+                 double eps) {
+  // A diagonal entry within eps of zero makes the matrix numerically singular.
+  if ((get_tensor(a).diagonal(0, -2, -1).abs() <= eps)
+          .any()
+          .item<bool>()) {
+    throw std::invalid_argument("can't solve for singular matrix");
+  }
+
   TORCH_CATCH_ERROR(
       [&]() {
         auto ts_a = get_tensor(a);
@@ -977,15 +1308,15 @@ REGISTER_TENSOR_NIF(cumulative_max);
 // cholesky - arity 1 and 2 versions
 fine::Ok<fine::ResourcePtr<TorchTensor>>
 cholesky_1(ErlNifEnv *env, fine::ResourcePtr<TorchTensor> t) {
-  return tensor_ok(torch::cholesky(get_tensor(t)));
+  return tensor_ok(torch::linalg_cholesky(get_tensor(t)));
 }
 
 fine::Ok<fine::ResourcePtr<TorchTensor>>
 cholesky_2(ErlNifEnv *env, fine::ResourcePtr<TorchTensor> t, bool upper) {
   if (upper) {
-    return tensor_ok(torch::cholesky(get_tensor(t)).mH());
+    return tensor_ok(torch::linalg_cholesky(get_tensor(t)).mH());
   }
-  return tensor_ok(torch::cholesky(get_tensor(t)));
+  return tensor_ok(torch::linalg_cholesky(get_tensor(t)));
 }
 
 REGISTER_TENSOR_NIF_ARITY(cholesky, cholesky_1);
@@ -1089,8 +1420,8 @@ fine::Ok<
                fine::ResourcePtr<TorchTensor>>>
 lu(ErlNifEnv *env, fine::ResourcePtr<TorchTensor> t) {
   try {
-    std::tuple<torch::Tensor, torch::Tensor> lu_result =
-        torch::linalg_lu_factor(get_tensor(t));
+    std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> lu_result =
+        torch::linalg_lu_factor_ex(get_tensor(t));
     std::tuple<torch::Tensor, torch::Tensor, torch::Tensor> plu =
         torch::lu_unpack(std::get<0>(lu_result), std::get<1>(lu_result));
     return fine::Ok(

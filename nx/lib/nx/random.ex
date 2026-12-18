@@ -94,7 +94,7 @@ defmodule Nx.Random do
     seed =
       case seed do
         seed when is_integer(seed) ->
-          Nx.u64(seed)
+          Nx.u64(Integer.mod(seed, 2 ** 64))
 
         %Nx.Tensor{} = seed when seed.type == {:u, 64} ->
           seed
@@ -248,9 +248,9 @@ defmodule Nx.Random do
 
     state = {xs, ks, rotations}
 
-    {_, {{nx1, nx2}, _, _}} =
-      while {x = Nx.tensor(1, type: :u32), state}, x < 6 do
-        {x + Nx.tensor(1, type: :u32), rolled_loop_step(x, state)}
+    {{nx1, nx2}, _, _} =
+      while state, x <- Nx.u32([1, 2, 3, 4, 5]), unroll: true do
+        rolled_loop_step(x, state)
       end
 
     {nx1, nx2}
@@ -268,7 +268,7 @@ defmodule Nx.Random do
 
   defnp rolled_loop_step(i, {{_xs1, _xs2} = xs, {k1, k2, k3}, {r1, r2}}) do
     {xs1, xs2} =
-      while xs, r <- r1 do
+      while xs, r <- r1, unroll: true do
         apply_round(xs, r)
       end
 
@@ -312,17 +312,18 @@ defmodule Nx.Random do
   end
 
   deftransformp mantissa_shift(nbits, type) do
-    mantissa =
-      case type do
-        {:f, 8} -> 2
-        {:f8_e4m3fn, 8} -> 3
-        {:bf, 16} -> 7
-        {:f, 16} -> 10
-        {:f, 32} -> 23
-        {:f, 64} -> 52
-      end
+    Nx.tensor(nbits - mantissa_bits(type), type: {:u, nbits})
+  end
 
-    Nx.tensor(nbits - mantissa, type: {:u, nbits})
+  defp mantissa_bits(type) do
+    case type do
+      {:f, 8} -> 2
+      {:f8_e4m3fn, 8} -> 3
+      {:bf, 16} -> 7
+      {:f, 16} -> 10
+      {:f, 32} -> 23
+      {:f, 64} -> 52
+    end
   end
 
   @doc """
@@ -517,7 +518,7 @@ defmodule Nx.Random do
       iex> normal
       #Nx.Tensor<
         f32
-        1.3694695
+        1.3694694
       >
 
       iex> key = Nx.Random.key(42)
@@ -538,8 +539,8 @@ defmodule Nx.Random do
       #Nx.Tensor<
         c64[2][2]
         [
-          [-0.7632761+0.86611277i, -0.1428289-0.7384796i],
-          [0.6784615+0.41183108i, -2.2695384-0.3689095i]
+          [-0.7632761+0.8661128i, -0.1428289-0.7384796i],
+          [0.67846143+0.41183105i, -2.2695382-0.36890945i]
         ]
       >
 
@@ -610,7 +611,7 @@ defmodule Nx.Random do
       iex> multivariate_normal
       #Nx.Tensor<
         f32[2]
-        [-1.3425945, -0.4081206]
+        [-1.3425944, -0.40812057]
       >
 
       iex> key = Nx.Random.key(12)
@@ -642,15 +643,15 @@ defmodule Nx.Random do
         [
           [
             [0.989145, 1.0795186],
-            [-0.9467806, 1.4781388]
+            [-0.94678074, 1.4781388]
           ],
           [
-            [2.2095864, -1.5294564],
+            [2.2095861, -1.5294561],
             [-0.79339206, 1.1211957]
           ],
           [
-            [0.10976296, -0.9959557],
-            [0.4754556, 1.1413804]
+            [0.109762974, -0.9959558],
+            [0.47545555, 1.1413804]
           ]
         ]
       >
@@ -1098,10 +1099,10 @@ defmodule Nx.Random do
   """
   defn gumbel_split(key, opts \\ []) do
     opts = keyword!(opts, shape: {}, type: {:f, 32})
-    type = opts[:type]
+    type = Nx.Type.normalize!(opts[:type])
     shape = opts[:shape]
 
-    if not Nx.Type.float?(type) do
+    if not Nx.Type.float?(type) or Nx.Type.complex?(type) do
       raise ArgumentError, "output type must be floating-point, got: #{inspect(type)}"
     end
 
@@ -1111,16 +1112,10 @@ defmodule Nx.Random do
     stop_grad(-Nx.log(-Nx.log(u)))
   end
 
-  deftransformp next_after_minus_1({_, bits}) do
-    # Get the floating point representation of -1 and
-    # convert it to a big integer so the precision comes last (after exponent)
-    <<x::size(^bits)-big>> = <<-1::float-size(bits)-big>>
-
-    # Decrement the precision by one (decrement because the sign is separate)
-    # and convert it back to a float
-    <<f::float-size(^bits)-big>> = <<x - 1::integer-size(bits)-big>>
-
-    f
+  deftransformp next_after_minus_1(type) do
+    # The largest representable value strictly greater than -1.0 has exponent -1
+    # and all mantissa bits set: -(2 - 2^-m) * 2^-1 = -1.0 + 2^-(m + 1).
+    -1.0 + :math.pow(2, -(mantissa_bits(type) + 1))
   end
 
   deftransformp float_or_complex(key, type, shape, fun) do

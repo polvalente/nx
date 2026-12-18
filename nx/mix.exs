@@ -2,7 +2,7 @@ defmodule Nx.MixProject do
   use Mix.Project
 
   @source_url "https://github.com/elixir-nx/nx"
-  @version "0.12.1"
+  @version "1.1.0"
 
   def project do
     [
@@ -40,7 +40,7 @@ defmodule Nx.MixProject do
 
   defp deps do
     [
-      {:complex, "~> 0.7"},
+      {:complex, "~> 1.2"},
       {:telemetry, "~> 0.4.0 or ~> 1.0"},
       {:ex_doc, "~> 0.29", only: :docs},
       {:makeup, "~> 1.2.1", only: :docs},
@@ -73,8 +73,12 @@ defmodule Nx.MixProject do
         "guides/advanced/vectorization.livemd",
         "guides/advanced/aggregation.livemd",
         "guides/advanced/automatic_differentiation.livemd",
+        "guides/advanced/autodiff_cookbook.livemd",
         "guides/advanced/complex_fft.livemd",
-        "guides/exercises/exercises-1-20.livemd"
+        "guides/exercises/exercises-1-20.livemd",
+        "guides/backend_documentation/convention.md": [
+          filename: "backend_documentation-convention"
+        ]
       ],
       skip_undefined_reference_warnings_on: ["CHANGELOG.md"],
       groups_for_docs: [
@@ -124,7 +128,6 @@ defmodule Nx.MixProject do
           Nx.Defn.Evaluator,
           Nx.Defn.Expr,
           Nx.Defn.Graph,
-          Nx.Defn.Token,
           Nx.Defn.Tree
         ],
         Blocks: ~r/^Nx\.Block\./
@@ -132,6 +135,7 @@ defmodule Nx.MixProject do
       groups_for_extras: [
         "Getting Started": ~r"^guides/getting_started/",
         Cheatsheets: ~r"^guides/cheatsheets/",
+        "Backend documentation": ~r"^guides/backend_documentation/",
         Exercises: ~r"^guides/exercises/",
         Advanced: ~r"^guides/advanced/"
       ]

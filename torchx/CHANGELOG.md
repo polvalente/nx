@@ -1,5 +1,30 @@
 # Changelog
 
+## v1.1.0 (2026-11-27)
+
+  * Factor singular matrices in `Nx.LinAlg.lu/2` instead of raising
+
+### Enhancements
+
+  * Reuse the buffer of donatable tensors in elementwise, indexing and view operations instead of copying them
+  * Drop the copy of the batched `Nx.dot/6` result
+  * Broadcast `Nx.eye/2` and `Nx.iota/2` results as views
+
+## v1.0.0 (2026-09-10)
+
+  * Update to latest Nx
+  * Support `Nx.to_pointer/2` and `Nx.from_pointer/5`
+
+## v0.13.1 (2026-08-10)
+
+  * Update to latest Nx to resolve bug (#1804)
+
+## v0.13.0 (2026-07-17)
+
+  * Update to latest Nx
+  * Add backend documentation guides
+  * Fix NIF/`on_load` ordering when loading LibTorch shared libraries
+
 ## v0.12.0 (2026-05-15)
 
   * Update to latest Nx

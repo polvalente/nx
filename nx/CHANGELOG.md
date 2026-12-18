@@ -1,5 +1,95 @@
 # Changelog
 
+## v1.1.0 (2026-11-27)
+
+### Enhancements
+
+  * [Nx.Defn.Evaluator] Mark values as donatable at their last use, so backends that run operations eagerly can reuse their buffers
+  * [Nx] Accept containers of tensors as `Nx.block/4` arguments
+
+### Bug fixes
+
+  * [Nx.Defn] Raise when the function given to a block reads a tensor from the enclosing scope instead of returning wrong results
+  * [Nx.Defn] Apply gradients for operations that create constants inside blocks
+  * [Nx.Defn] Preserve tensor dimensions that match vectorized axis sizes in conditional gradients
+  * [Nx.Defn] Avoid counting gradient contributions twice when differentiating conditionals
+  * [Nx.Defn] Pass gradients through metadata nodes on tuples
+  * [Nx] Read Elixir number literals at the precision of element-wise binary operations
+  * [Nx] Raise when an integer does not fit the type of a tensor created with `Nx.tensor/2`, `Nx.to_tensor/1` or a `defn` literal, instead of wrapping it
+  * [Nx.Defn] Return finite gradients for `Nx.sigmoid/1` at very negative and non-finite inputs
+  * [Nx.Defn] Keep vectorized entries apart in `Nx.block/4` under `jit`
+  * [Nx] Make `Nx.Type.merge/2` independent of argument order for `:f8_e4m3fn`, and raise when merging it with `:f8`
+  * [Nx] Keep the `:f8_e4m3fn` type in element-wise binary operations with a number, instead of returning `:f32`
+  * [Nx] Support `:f8_e4m3fn` in `Nx.Type.cast_number!/2`
+  * [Nx.Constants] Return the correct `:f8_e4m3fn` values from `epsilon/2`, `pi/2`, `e/2` and `euler_gamma/2`
+  * [Nx.BinaryBackend] Pad in the merged type of the tensor and the pad value in `Nx.pad/3`
+  * [Nx.Defn.Evaluator] Evaluate expressions used by both a `cond` predicate and its branches once, instead of again when the predicate is false
+  * [Nx] Keep the input type in `Nx.log2/1`, `Nx.log10/1` and `Nx.log/2` with a number base, instead of returning f32 for every float type narrower than f32, and compute them at f64 precision for f64 input
+  * [Nx.LinAlg] Keep the input type in `Nx.LinAlg.invert/1` for f16 and bf16 matrices, instead of returning f32
+
+## v1.0.0 (2026-09-10)
+
+### Enhancements
+
+  * [Nx.Defn] Add `runtime_raise/1` to raise a runtime error from inside `defn` based on tensor values
+  * [Nx.Defn] Lift buffer donation to `Nx.Defn`, so it no longer needs separate handling in each compiler
+  * [Nx.Defn] Rename hooks to `io_call`; pass named io_calls to `Nx.Defn.jit/2` under the `:hooks` option
+  * [Nx] Accept sub-byte bitstrings in `Nx.from_binary/3`
+  * [Nx.Defn] Accept constant tensor arguments in `Nx.block/4`
+
+### Bug fixes
+
+  * [Nx] Read float literals at the precision of the expression around them
+  * [Nx] Keep a reshaped float constant a constant
+  * [Nx] Raise `ArgumentError` for multiple `:auto` dimensions in `Nx.reshape/2`
+  * [Nx] Fix `Nx.inspect` crash on sub-byte integer tensors
+  * [Nx] Fix multi-tensor op dispatch to consider all tensor arguments, not just the first
+  * [Nx.LinAlg] Fix `Nx.LinAlg.eigh/2` dropping the batch dimension for 1x1 matrices
+  * [Nx.LinAlg] Fix `Nx.LinAlg.pinv/1` for batched input
+  * [Nx.LinAlg] Fix `Nx.LinAlg.qr/2` gradient for tall and wide matrices
+  * [Nx.LinAlg] Fix batched gradients for `svd` and `eigh`
+  * [Nx.Defn] Fix `while` gradient propagation and carry types
+  * [Nx.Defn] Fix gradient of functions with tuple outputs not broadcasting onto unused outputs
+  * [Nx.Defn] Seed the gradient backward pass from the expression's own type
+  * [Nx.Defn] Do not propagate donatable marks onto results
+  * [Nx.Defn.Evaluator] Return the modified tensor expression from the cache computation for `:hooks`
+
+### Deprecations and breaking changes
+
+  * [Nx] Remove `Nx.reflect/2`, deprecated in favor of `Nx.pad_outer/3`
+  * [Nx] Remove the `~M` and `~V` sigils, deprecated in favor of `~MAT` and `~VEC`
+  * [Nx.Defn] Remove `hook/2` and `hook/3`, deprecated in favor of `io_call/2` and `io_call/3`
+  * [Nx.Defn] Remove token-based hooks (`create_token/0`, `hook_token/3`, `hook_token/4`, `attach_token/2`, and `Nx.Defn.Token`)
+
+## v0.13.1 (2026-08-10)
+
+### Bug fixes
+
+  * [Nx.Defn.Evaluator] Return the modified tensor expression from the cache computation for :hooks
+
+## v0.13.0 (2026-07-17)
+
+### Enhancements
+
+  * [Nx] Add `Nx.pad_outer/3` with `:cyclic`, `:mirror`, `:replicate`, and `:reflect` padding modes
+  * [Nx.Defn] Simplify hooks so they no longer require token plumbing
+  * [Nx.Testing] Improve assertions for vectorized tensors
+  * [Nx] Add backend documentation convention and guides
+
+### Bug fixes
+
+  * [Nx.Defn] Fix vectorized `grad/2` for ops that cross the devectorization boundary
+  * [Nx.Defn] Fix `Nx.clip` gradient applying the upstream gradient twice
+  * [Nx.LinAlg] Fix batched gradients for `lu`, `invert`, `triangular_solve`, and `determinant`
+  * [Nx.Defn.Graph] Keep nested scopes hermetic when splitting expressions
+  * [Nx.Defn.Graph] Do not hoist non-expr tensor arguments
+  * [Nx.Defn] Raise a clearer error when calling `grad` with closure-captured tensors
+
+### Deprecations
+
+  * [Nx.Defn] Deprecate token-based hooks (`create_token/0`, `hook_token/3`, `hook_token/4`, `attach_token/2`, and `Nx.Defn.Token`); use `hook/2` or `hook/3` instead
+  * [Nx] Deprecate `Nx.reflect/2` in favor of `Nx.pad_outer/3`
+
 ## v0.12.1 (2026-05-15)
 
 ### Enhancements

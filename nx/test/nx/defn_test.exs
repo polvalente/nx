@@ -5,6 +5,7 @@ defmodule Nx.DefnTest do
   alias Nx.Defn.{Expr, Debug, Evaluator}
   alias Nx.DefnTest.Sample
   import Nx.Defn
+  import Nx.Testing
 
   defmacrop location(plus) do
     file = Path.relative_to_cwd(__CALLER__.file)
@@ -931,6 +932,373 @@ defmodule Nx.DefnTest do
     end
   end
 
+  describe "block" do
+    defmodule VectorizedNonlinear do
+      defstruct []
+    end
+
+    test "raises when the body mixes an argument with a tensor from the enclosing scope" do
+      assert_raise RuntimeError, ~r/expressions come from different contexts/, fn ->
+        Nx.Defn.jit(fn x, weight ->
+          Nx.block(%VectorizedNonlinear{}, [x], nil, fn _, x -> Nx.multiply(x, weight) end)
+        end).(Nx.tensor([1.0, 2.0, 3.0]), Nx.tensor([2.0, 3.0, 4.0]))
+      end
+    end
+
+    test "raises when the body returns a tensor from the enclosing scope" do
+      assert_raise ArgumentError, ~r/returned a tensor from the enclosing scope/, fn ->
+        Nx.Defn.jit(fn x, y ->
+          Nx.block(%VectorizedNonlinear{}, [x], nil, fn _, _x -> y end)
+        end).(Nx.tensor([1.0, 2.0]), Nx.tensor([3.0, 4.0]))
+      end
+    end
+
+    test "raises when the body reads a tensor from the enclosing scope inside grad" do
+      assert_raise RuntimeError, ~r/expressions come from different contexts/, fn ->
+        Nx.Defn.jit(fn x, w ->
+          grad(w, fn w ->
+            Nx.sum(
+              Nx.block(%VectorizedNonlinear{}, [x], nil, fn _, x -> Nx.sin(Nx.dot(x, w)) end)
+            )
+          end)
+        end).(Nx.tensor([[0.5, 1.0], [1.5, 2.0]]), Nx.tensor([[0.5, -0.3], [0.2, 0.8]]))
+      end
+    end
+
+    @tag compiler: Evaluator
+    test "applies gradients for a block whose output is a constant-creating comparison" do
+      input = Nx.tensor([-0.7, 0.3, 0.7])
+      body = fn _, argument -> Nx.greater(argument, 0) end
+
+      gradient =
+        grad(input, fn argument ->
+          Nx.sum(Nx.block(%VectorizedNonlinear{}, [argument], nil, body))
+        end)
+
+      assert_equal(gradient, Nx.broadcast(0.0, {3}))
+    end
+
+    @tag compiler: Evaluator
+    test "applies gradients for a block returning a value and a constant-creating mask" do
+      input = Nx.tensor([-0.7, 0.3, 0.7])
+      body = fn _, argument -> {Nx.sin(argument), Nx.greater(argument, 0)} end
+
+      plain =
+        grad(input, fn argument ->
+          Nx.sum(Nx.multiply(Nx.sin(argument), Nx.greater(argument, 0)))
+        end)
+
+      expected = Nx.select(Nx.greater(input, 0), Nx.cos(input), 0)
+      assert_all_close(plain, expected)
+
+      gradient =
+        grad(input, fn argument ->
+          {value, mask} = Nx.block(%VectorizedNonlinear{}, [argument], nil, body)
+          Nx.sum(Nx.multiply(value, mask))
+        end)
+
+      assert_all_close(gradient, expected)
+    end
+
+    @tag compiler: Evaluator
+    test "applies gradients when a constant-creating block output is unused" do
+      input = Nx.tensor([-0.7, 0.3, 0.7])
+
+      gradient =
+        grad(input, fn argument ->
+          {value, _mask} =
+            Nx.block(%VectorizedNonlinear{}, [argument], nil, fn _, argument ->
+              {Nx.sin(argument), Nx.greater(argument, 0)}
+            end)
+
+          Nx.sum(value)
+        end)
+
+      assert_all_close(gradient, Nx.cos(input))
+    end
+
+    @tag compiler: Evaluator
+    test "applies gradients for a block whose output is a constant-creating floor" do
+      input = Nx.tensor([-0.7, 0.3, 1.7])
+
+      gradient =
+        grad(input, fn argument ->
+          Nx.sum(
+            Nx.block(%VectorizedNonlinear{}, [argument], nil, fn _, argument ->
+              Nx.floor(argument)
+            end)
+          )
+        end)
+
+      assert_equal(gradient, Nx.broadcast(0.0, {3}))
+    end
+
+    @tag compiler: Evaluator
+    test "applies gradients for blocks with constant-creating outputs and vectorized inputs" do
+      input = Nx.tensor([[-0.7, 0.3], [0.7, -0.3]]) |> Nx.vectorize(:batch)
+
+      gradient =
+        grad(input, fn argument ->
+          {value, mask} =
+            Nx.block(%VectorizedNonlinear{}, [argument], nil, fn _, argument ->
+              {Nx.sin(argument), Nx.greater(argument, 0)}
+            end)
+
+          Nx.sum(Nx.multiply(value, mask))
+        end)
+
+      assert gradient.vectorized_axes == [batch: 2]
+      assert_all_close(gradient, Nx.select(Nx.greater(input, 0), Nx.cos(input), 0))
+    end
+
+    @tag compiler: Evaluator
+    test "applies gradients for a constant-creating mask consumed inside the block" do
+      input = Nx.tensor([-0.7, 0.3, 0.7])
+
+      gradient =
+        grad(input, fn argument ->
+          Nx.sum(
+            Nx.block(%VectorizedNonlinear{}, [argument], nil, fn _, argument ->
+              Nx.multiply(Nx.sin(argument), Nx.greater(argument, 0))
+            end)
+          )
+        end)
+
+      assert_all_close(gradient, Nx.select(Nx.greater(input, 0), Nx.cos(input), 0))
+    end
+
+    @tag compiler: Evaluator
+    test "differentiates nonlinear vectorized block outputs" do
+      input = Nx.tensor([[0.0, 1.0], [2.0, 3.0]]) |> Nx.vectorize(:batch)
+
+      actual =
+        Nx.Defn.jit(fn input ->
+          grad(input, fn x ->
+            value =
+              Nx.block(%VectorizedNonlinear{}, [x], nil, fn _, x ->
+                Nx.add(Nx.sin(x), Nx.cos(x))
+              end)
+
+            Nx.sum(Nx.exp(value))
+          end)
+        end).(input)
+
+      expected =
+        Nx.multiply(
+          Nx.exp(Nx.add(Nx.sin(input), Nx.cos(input))),
+          Nx.subtract(Nx.cos(input), Nx.sin(input))
+        )
+
+      Nx.Testing.assert_all_close(actual, expected)
+    end
+
+    defmodule ContainerBlock do
+      defstruct []
+    end
+
+    @tag compiler: Evaluator
+    test "accepts a container argument" do
+      x = Nx.tensor([1.0, 2.0, 3.0])
+      weights = %{scale: Nx.tensor([2.0, 3.0, 4.0]), bias: Nx.tensor(0.5)}
+
+      fun = fn x, weights ->
+        Nx.block(%ContainerBlock{}, [x, weights], nil, fn _, x, %{scale: scale, bias: bias} ->
+          Nx.add(Nx.multiply(x, scale), bias)
+        end)
+      end
+
+      assert_equal(Nx.Defn.jit(fun).(x, weights), Nx.tensor([2.5, 6.5, 12.5]))
+
+      expr = Nx.Defn.debug_expr(fun).(x, weights)
+      assert inspect(expr) =~ "block %Nx.DefnTest.ContainerBlock{}, a, b, c"
+    end
+
+    @tag compiler: Evaluator
+    test "accepts a container argument with a vectorized entry" do
+      left = Nx.tensor([[0.0, 1.0], [2.0, 3.0]]) |> Nx.vectorize(:batch)
+      right = Nx.tensor([0.5, 1.5])
+
+      {actual, mask} =
+        Nx.Defn.jit(fn pair ->
+          Nx.block(%ContainerBlock{}, [pair], nil, fn _, {left, right} ->
+            {Nx.add(Nx.sin(left), Nx.cos(right)), Nx.greater(left, right)}
+          end)
+        end).({left, right})
+
+      assert_all_close(actual, Nx.add(Nx.sin(left), Nx.cos(right)))
+      assert_equal(mask, Nx.greater(left, right))
+    end
+
+    @tag compiler: Evaluator
+    test "differentiates through a container argument" do
+      x = Nx.tensor([[0.5, 1.0], [1.5, 2.0]])
+      w = Nx.tensor([[0.5, -0.3], [0.2, 0.8]])
+
+      actual =
+        Nx.Defn.jit(fn x, w ->
+          grad({x, w}, fn {x, w} ->
+            Nx.sum(
+              Nx.block(%ContainerBlock{}, [{x, w}], nil, fn _, {x, w} ->
+                Nx.sin(Nx.dot(x, w))
+              end)
+            )
+          end)
+        end).(x, w)
+
+      expected =
+        Nx.Defn.jit(fn x, w -> grad({x, w}, fn {x, w} -> Nx.sum(Nx.sin(Nx.dot(x, w))) end) end).(
+          x,
+          w
+        )
+
+      {actual_x, actual_w} = actual
+      {expected_x, expected_w} = expected
+      assert_all_close(actual_x, expected_x)
+      assert_all_close(actual_w, expected_w)
+    end
+
+    @tag compiler: Evaluator
+    test "takes more tensors in one container than a function can take as arguments" do
+      count = 300
+      tensors = Enum.map(1..count, &Nx.tensor(&1 * 1.0))
+
+      sum_all = fn tensors ->
+        Nx.block(%ContainerBlock{}, [tensors], nil, fn _, tensors ->
+          tensors |> Tuple.to_list() |> Nx.stack() |> Nx.sum()
+        end)
+      end
+
+      result = Nx.Defn.jit(sum_all).(List.to_tuple(tensors))
+      assert_equal(result, Nx.tensor(count * (count + 1) / 2))
+
+      gradient =
+        Nx.Defn.jit(fn tensors -> grad(tensors, sum_all) end).(List.to_tuple(tensors))
+
+      assert tuple_size(gradient) == count
+      assert_equal(elem(gradient, 0), Nx.tensor(1.0))
+      assert_equal(elem(gradient, count - 1), Nx.tensor(1.0))
+    end
+
+    @tag compiler: Evaluator
+    test "accepts a constant tensor argument" do
+      rhs = Nx.tensor([4.0, 3.0, 2.0])
+      mat = Nx.tensor([[4.0, 1.0, 0.5], [1.0, 3.0, 0.2], [0.5, 0.2, 2.0]])
+
+      assert_all_close(
+        Nx.Defn.jit(fn a -> Nx.LinAlg.solve(a, rhs) end).(mat),
+        Nx.LinAlg.solve(mat, rhs)
+      )
+    end
+
+    defn block_with_while(x) do
+      run_block(x, fn x ->
+        {_i, x} =
+          while {i = 0, x}, i < 3 do
+            {i + 1, x * 2}
+          end
+
+        {x, Nx.sum(x)}
+      end)
+    end
+
+    defn block_with_custom_grad(x) do
+      run_block(x, fn x -> custom_grad(x * 2, [x], fn g -> [g * 5] end) end)
+    end
+
+    defn block_with_stop_grad(x), do: run_block(x, fn x -> stop_grad(x) * x end)
+
+    deftransformp run_block(x, body) do
+      Nx.block(%ContainerBlock{}, [x], nil, fn _, x -> body.(x) end)
+    end
+
+    @tag compiler: Evaluator
+    test "evaluates a while in the body" do
+      {result, sum} = block_with_while(Nx.tensor([1.0, 2.0]))
+      assert_equal(result, Nx.tensor([8.0, 16.0]))
+      assert_equal(sum, Nx.tensor(24.0))
+    end
+
+    @tag compiler: Evaluator
+    test "evaluates a while in the body with a vectorized argument" do
+      x = Nx.tensor([[1.0, 2.0], [3.0, 4.0]]) |> Nx.vectorize(:batch)
+      {result, sum} = block_with_while(x)
+      assert_equal(result, Nx.multiply(x, 8))
+      assert_equal(sum, Nx.tensor([24.0, 56.0]) |> Nx.vectorize(:batch))
+    end
+
+    @tag compiler: Evaluator
+    test "evaluates the value and the gradient of a body with gradient metadata" do
+      x = Nx.tensor([1.0, 2.0])
+
+      {value, gradient} = value_and_grad(x, &Nx.sum(block_with_custom_grad(&1)))
+      assert_equal(value, Nx.tensor(6.0))
+      assert_equal(gradient, Nx.tensor([5.0, 5.0]))
+
+      {value, gradient} = value_and_grad(x, &Nx.sum(block_with_stop_grad(&1)))
+      assert_equal(value, Nx.tensor(5.0))
+      assert_equal(gradient, x)
+    end
+
+    @tag compiler: Evaluator
+    test "runs the hook of a named io_call in the body" do
+      parent = self()
+
+      fun = fn x ->
+        Nx.block(%ContainerBlock{}, [x], nil, fn _, x -> Nx.io_call(Nx.exp(x), :body) end)
+      end
+
+      hooks = %{body: &send(parent, {:body, &1})}
+      result = Nx.Defn.jit(fun, hooks: hooks).(Nx.tensor([0.0, 1.0]))
+
+      assert_received {:body, value}
+      refute_received {:body, _}
+      assert_equal(value, result)
+    end
+
+    defmodule PerEntrySum do
+      defstruct []
+    end
+
+    @tag compiler: Evaluator
+    test "keeps vectorized entries apart" do
+      input = Nx.tensor([[2.0, 1.0], [0.5, 3.0]]) |> Nx.vectorize(:batch)
+      body = fn _, x -> Nx.sum(Nx.sin(x)) end
+
+      parameter = Nx.Defn.jit(fn x -> Nx.block(%PerEntrySum{}, [x], nil, body) end).(input)
+      assert parameter.vectorized_axes == [batch: 2]
+      assert_all_close(parameter, Nx.sum(Nx.sin(input)))
+
+      intermediate =
+        Nx.Defn.jit(fn x -> Nx.block(%PerEntrySum{}, [Nx.cos(x)], nil, body) end).(input)
+
+      assert intermediate.vectorized_axes == [batch: 2]
+      assert_all_close(intermediate, Nx.sum(Nx.sin(Nx.cos(input))))
+    end
+
+    @tag compiler: Evaluator
+    test "accepts a vectorized tensor captured from outside the function" do
+      captured = Nx.tensor([[0.5, 1.0], [1.5, 2.0], [2.5, 3.0]]) |> Nx.vectorize(:batch)
+      weight = Nx.tensor([[0.5, -0.3], [0.2, 0.8]])
+      body = fn _, x, w -> Nx.sin(Nx.dot(x, w)) end
+
+      forward =
+        Nx.Defn.jit(fn w -> Nx.block(%PerEntrySum{}, [captured, w], nil, body) end).(weight)
+
+      assert forward.vectorized_axes == [batch: 3]
+      assert_all_close(forward, Nx.sin(Nx.dot(captured, weight)))
+
+      gradient =
+        Nx.Defn.grad(weight, fn w ->
+          Nx.sum(Nx.block(%PerEntrySum{}, [captured, w], nil, body))
+        end)
+
+      assert_all_close(
+        gradient,
+        Nx.Defn.grad(weight, fn w -> Nx.sum(Nx.sin(Nx.dot(captured, w))) end)
+      )
+    end
+  end
+
   describe "macros" do
     defmodule Macros do
       defmacro add(a, b) do
@@ -1191,9 +1559,29 @@ defmodule Nx.DefnTest do
       end
     end
 
-    test "raises lazily" do
+    test "does not evaluate the other boolean branch" do
       assert if_boolean_raise(boolean: true) == Expr.tensor(1)
+    end
+
+    test "raises when the boolean else branch is taken" do
       assert_raise ArgumentError, "oops", fn -> if_boolean_raise(boolean: false) end
+    end
+
+    defn if_rank_raise(t) do
+      if Nx.rank(t) != 2 do
+        raise ArgumentError, "tensor must have rank 2"
+      end
+
+      {r, c} = Nx.shape(t)
+      r + c
+    end
+
+    test "aborts tracing when a known if predicate raises" do
+      assert_raise ArgumentError, "tensor must have rank 2", fn ->
+        if_rank_raise(Nx.tensor([1, 2, 3]))
+      end
+
+      assert if_rank_raise(Nx.tensor([[1, 2], [3, 4]])) == Expr.tensor(4)
     end
 
     test "raises correct error on incompatible shapes" do
@@ -1389,21 +1777,19 @@ defmodule Nx.DefnTest do
                  Nx.Defn.Expr
                  parameter a:0                           s32
                  parameter c:1                           s32[2][1][2]
-                 parameter h:2                           s32
-                 parameter l:3                           s32[1][2]
+                 parameter g:2                           s32
+                 parameter k:3                           s32[1][2]
                  b = greater a, 0                        u8
-                 d = reshape 1                           s32[1][1][1]
-                 e = add c, d                            s32[2][1][2]
-                 f = broadcast e, {2, 2, 2}, [0, 1, 2]   s32[2][2][2]
-                 g = less a, 0                           u8
-                 i = subtract h, 1                       s32
-                 j = reshape i                           s32[1][1][1]
-                 k = broadcast j, {2, 2, 2}, [0, 1, 2]   s32[2][2][2]
-                 m = reshape 2                           s32[1][1]
-                 n = multiply l, m                       s32[1][2]
-                 o = reshape n                           s32[1][2][1]
-                 p = broadcast o, {2, 2, 2}, [0, 1, 2]   s32[2][2][2]
-                 q = cond b -> f, g -> k, true -> p      s32[2][2][2]
+                 d = add 1, c                            s32[2][1][2]
+                 e = broadcast d, {2, 2, 2}, [0, 1, 2]   s32[2][2][2]
+                 f = less a, 0                           u8
+                 h = subtract g, 1                       s32
+                 i = reshape h                           s32[1][1][1]
+                 j = broadcast i, {2, 2, 2}, [0, 1, 2]   s32[2][2][2]
+                 l = multiply 2, k                       s32[1][2]
+                 m = reshape l                           s32[1][2][1]
+                 n = broadcast m, {2, 2, 2}, [0, 1, 2]   s32[2][2][2]
+                 o = cond b -> e, f -> j, true -> n      s32[2][2][2]
                >
                """)
 
@@ -2134,6 +2520,53 @@ defmodule Nx.DefnTest do
       assert_raise RuntimeError,
                    ~r"cannot build defn because expressions come from different contexts: :root and {:while, #Reference<[^>]+>}",
                    fn -> while_mixed_context(Nx.tensor(0), Nx.tensor(1)) end
+    end
+
+    defn while_block_mixed_context_lhs(a) do
+      x = a + 1
+
+      while {x, i = 0}, i < 10 do
+        x_next = Nx.LinAlg.solve(a, x)
+        {x_next, i + 1}
+      end
+    end
+
+    defn while_block_mixed_context_rhs(a) do
+      x = a + 1
+
+      while {x, i = 0}, i < 10 do
+        x_next = Nx.LinAlg.solve(x, a)
+        {x_next, i + 1}
+      end
+    end
+
+    test "raises on mixed context when a block captures an outer tensor as the left argument" do
+      a = Nx.tensor([[1.0, 0.0], [0.0, 1.0]])
+
+      assert_raise RuntimeError,
+                   ~r"cannot build defn because expressions come from different contexts: \{:while, #Reference<[^>]+>\} and :root",
+                   fn -> while_block_mixed_context_lhs(a) end
+    end
+
+    test "raises on mixed context when a block captures an outer tensor as the right argument" do
+      a = Nx.tensor([[1.0, 0.0], [0.0, 1.0]])
+
+      assert_raise RuntimeError,
+                   ~r"cannot build defn because expressions come from different contexts: :root and \{:while, #Reference<[^>]+>}",
+                   fn -> while_block_mixed_context_rhs(a) end
+    end
+
+    defn while_block_constant_args(x) do
+      while {x}, _i <- 0..1 do
+        not_first = Nx.logical_not(Nx.equal(Nx.iota({3}), 0))
+        {Nx.select(Nx.logical_and(Nx.greater(x, 0), not_first), x, 0)}
+      end
+    end
+
+    @tag compiler: Evaluator
+    test "uses a block with only constant arguments inside while" do
+      assert {result} = while_block_constant_args(Nx.tensor([1, 2, 3]))
+      assert_equal(result, Nx.tensor([0, 2, 3]))
     end
 
     defn while_condition_opts(a) do
@@ -2944,6 +3377,31 @@ defmodule Nx.DefnTest do
 
       assert vectorized_metadata(x, z) == vec_nonvec_result
       assert vectorized_metadata_tuple(x, z) == vec_nonvec_result
+    end
+  end
+
+  describe "multi-tensor ops with captured closure tensors" do
+    @describetag compiler: Evaluator
+
+    test "put_slice in a jit closure over a concrete target" do
+      t = Nx.tensor([1.0, 2.0, 3.0, 4.0, 5.0])
+      jitted = Nx.Defn.jit(fn p -> Nx.put_slice(t, [1], p) end)
+
+      assert jitted.(Nx.tensor([10.0, 20.0])) == Nx.tensor([1.0, 10.0, 20.0, 4.0, 5.0])
+    end
+
+    test "clip in a jit closure over a concrete target" do
+      t = Nx.tensor([1.0, 2.0, 3.0, 4.0, 5.0])
+      jitted = Nx.Defn.jit(fn lo -> Nx.clip(t, lo, 10.0) end)
+
+      assert jitted.(Nx.tensor(1.5)) == Nx.tensor([1.5, 2.0, 3.0, 4.0, 5.0])
+    end
+
+    test "gather in a jit closure over a concrete source" do
+      t = Nx.tensor([1.0, 2.0, 3.0, 4.0, 5.0])
+      jitted = Nx.Defn.jit(fn idx -> Nx.gather(t, Nx.reshape(idx, {3, 1})) end)
+
+      assert jitted.(Nx.tensor([0, 2, 4], type: :s32)) == Nx.tensor([1.0, 3.0, 5.0])
     end
   end
 end

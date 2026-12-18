@@ -1,7 +1,7 @@
 defmodule Nx.RandomTest do
   use ExUnit.Case, async: true
 
-  import Nx.Helpers
+  import Nx.Testing
 
   doctest Nx.Random
 
@@ -154,11 +154,40 @@ defmodule Nx.RandomTest do
 
       # complex
       assert Nx.Random.normal_split(key, 0.0, 100.0, type: :c64) ==
-               Nx.complex(-0.7426699995994568, 6.513391971588135)
+               Nx.complex(-0.7426701188087463, 6.513392925262451)
 
       # upcast
       assert Nx.Random.normal_split(key, 0, 100, type: :f64) ==
-               Nx.tensor(-0.7426618728545261, type: :f64)
+               Nx.tensor(-0.7426619192938078, type: :f64)
+
+      # 8-bit floats
+      for type <- [:f8_e4m3fn, :f8] do
+        result = Nx.Random.normal_split(key, 0, 1, shape: {256}, type: type)
+        assert Nx.type(result) == Nx.Type.normalize!(type)
+        assert Nx.any(Nx.is_infinity(result)) == Nx.tensor(0, type: :u8)
+        assert Nx.any(Nx.is_nan(result)) == Nx.tensor(0, type: :u8)
+      end
+
+      # bf16 finiteness and exact type-specific next_after(-1.0) lower bound
+      bf16_samples = Nx.Random.normal_split(key, 0, 1, shape: {1000}, type: :bf16)
+      assert Nx.any(Nx.is_infinity(bf16_samples)) == Nx.tensor(0, type: :u8)
+      assert Nx.any(Nx.is_nan(bf16_samples)) == Nx.tensor(0, type: :u8)
+
+      for {type, expected_min} <- [
+            {:f8, -0.875},
+            {:f8_e4m3fn, -0.9375},
+            {:bf16, -0.99609375},
+            {:f16, -0.99951171875}
+          ] do
+        expr = Nx.Defn.debug_expr(&Nx.Random.normal_split(&1, 0, 1, type: type)).(key)
+        %{data: %{op: :metadata, args: [mul, _]}} = expr
+        %{data: %{op: :multiply, args: [_sqrt2, erf_inv]}} = mul
+        %{data: %{op: :erf_inv, args: [u_meta]}} = erf_inv
+        %{data: %{op: :metadata, args: [u_max, _]}} = u_meta
+        %{data: %{op: :max, args: [_u_add, min_val]}} = u_max
+        %{data: %{op: :constant, args: [actual_min]}} = min_val
+        assert actual_min == expected_min
+      end
     end
 
     test "multivariate_normal" do
@@ -175,11 +204,11 @@ defmodule Nx.RandomTest do
                key,
                Nx.tensor([0.0, 0.0], type: :f32),
                Nx.eye(2, type: :f32)
-             ) == Nx.tensor([0.37033146619796753, -0.9389335513114929], type: :f32)
+             ) == Nx.tensor([0.37033140659332275, -0.9389336705207825], type: :f32)
 
       # int to float cast
       assert Nx.Random.multivariate_normal_split(key, Nx.tensor([0, 0]), Nx.eye(2)) ==
-               Nx.tensor([0.37033146619796753, -0.9389335513114929], type: :f32)
+               Nx.tensor([0.37033140659332275, -0.9389336705207825], type: :f32)
 
       # f32 to bf16 downcast
       assert Nx.Random.multivariate_normal_split(
@@ -203,7 +232,34 @@ defmodule Nx.RandomTest do
                Nx.tensor([0.0, 0.0], type: :f32),
                Nx.eye(2, type: :f32),
                type: :f64
-             ) == Nx.tensor([-1.3117988877107423, -0.708217598850204], type: :f64)
+             ) == Nx.tensor([-1.3117987538790747, -0.7082175895686632], type: :f64)
+    end
+
+    test "gumbel" do
+      key = Nx.Random.key(44)
+
+      # default
+      assert Nx.type(Nx.Random.gumbel_split(key)) == {:f, 32}
+
+      # shorthand atom and tuple types
+      for type <- [:f32, {:f, 32}, :f64, :f16, :bf16, :f8_e4m3fn, :f8] do
+        result = Nx.Random.gumbel_split(key, shape: {16}, type: type)
+        assert Nx.type(result) == Nx.Type.normalize!(type)
+        assert Nx.any(Nx.is_infinity(result)) == Nx.tensor(0, type: :u8)
+        assert Nx.any(Nx.is_nan(result)) == Nx.tensor(0, type: :u8)
+      end
+
+      assert_raise ArgumentError, ~r/output type must be floating-point/, fn ->
+        Nx.Random.gumbel_split(key, type: :s32)
+      end
+
+      assert_raise ArgumentError, ~r/output type must be floating-point/, fn ->
+        Nx.Random.gumbel_split(key, type: :c64)
+      end
+
+      assert_raise ArgumentError, ~r/invalid numerical type/, fn ->
+        Nx.Random.gumbel_split(key, type: :invalid)
+      end
     end
   end
 

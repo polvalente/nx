@@ -28,7 +28,7 @@ defmodule EXLA do
   In a script/notebook, you would do:
 
       Mix.install([
-        {:exla, "~> 0.2"}
+        {:exla, "~> 1.0"}
       ])
 
       Nx.global_default_backend(EXLA.Backend)
@@ -44,9 +44,7 @@ defmodule EXLA do
   To use GPUs/TPUs, you must also set the appropriate value for the
   [`XLA_TARGET`](https://github.com/elixir-nx/xla#xla_target) environment
   variable. If you have GPU/TPU enabled, we recommend setting the environment
-  variable for your machine altogether. For CUDA, setting
-  `ELIXIR_ERL_OPTIONS="+sssdio 128"` is also required on more complex operations
-  to increase CUDA's compiler stack size.
+  variable for your machine altogether.
 
   Note that setting the `EXLA.Backend` does not enable the EXLA compiler.
   You must still pass the `compiler: EXLA` option to `Nx.Defn` functions
@@ -81,6 +79,16 @@ defmodule EXLA do
   a registered native handler). Implement the `EXLA.CustomCall` protocol for
   your block tag struct; see `EXLA.CustomCall` for the `call/4` contract,
   including returning `:skip` to fall back to the block's default Elixir callback.
+
+  The native library implementing the handler is loaded with `load_dylib/1`,
+  which must happen before compiling any function that emits the target name.
+
+  Backend-specific behaviour, options, and limitations for Nx functions are
+  documented in the [Backend documentation](backend_documentation.html) guides
+  (for example [Nx](backend_documentation-nx.html) and
+  [Nx.LinAlg](backend_documentation-nx_lin_alg.html)). See also the
+  [backend documentation convention](https://hexdocs.pm/nx/backend_documentation-convention.html)
+  in the Nx package.
 
   ## Clients
 
@@ -126,7 +134,15 @@ defmodule EXLA do
   Each client configuration accepts the following options:
 
     * `:platform` - the platform the client runs on. It can be
-      `:host` (CPU), `:cuda`, `:rocm`, or `:tpu`. Defaults to `:host`.
+      `:host` (CPU), `:cuda`, `:rocm`, `:tpu`, or `:pjrt_plugin` (an
+      externally loaded PJRT plugin, see below). Defaults to `:host`.
+
+    * `:device_type` - required for the `:pjrt_plugin` platform. The device
+      type string the PJRT plugin registers under (for example `"tt"`).
+
+    * `:plugin_path` - required for the `:pjrt_plugin` platform. The path to
+      the PJRT plugin shared library to load (for example the tt-xla
+      `pjrt_plugin_tt.so`).
 
     * `:default_device_id` - the default device ID to run on.
       For example, if you have two GPUs, you can choose a different
@@ -138,6 +154,20 @@ defmodule EXLA do
     * `:memory_fraction` - how much memory of a GPU device to
       allocate. Defaults to `0.9`.
 
+  ### External PJRT plugins (`:pjrt_plugin`)
+
+  Besides the built-in platforms, EXLA can target any hardware that ships
+  a PJRT C-API plugin (a shared library) by loading it at runtime. Use the
+  `:pjrt_plugin` platform together with `:device_type` and `:plugin_path`:
+
+      config :exla, :clients,
+        tt: [platform: :pjrt_plugin, device_type: "tt", plugin_path: "/path/to/pjrt_plugin_tt.so"]
+
+  The plugin is loaded via its `GetPjrtApi` entrypoint and registered under
+  `:device_type`. Any environment the plugin itself requires (for example a
+  vendor runtime root directory) must be set in the OS environment before the
+  VM starts; EXLA does not manage it.
+
   ### Memory preallocation
 
   XLA preallocates memory in GPU devices. This means that, if you are to
@@ -147,6 +177,14 @@ defmodule EXLA do
   You can disable this behaviour by setting `preallocate: false` on the
   client configuration, as specified above. You may also use
   `:memory_fraction` to control how much is preallocated.
+
+  ### Out of memory errors
+
+  A program that runs out of memory while it executes raises
+  `EXLA.OutOfMemoryError`, which gives the requested size, the device and
+  the memory EXLA holds, so you can rescue it and retry with a smaller batch.
+  Compiling a program and moving data to a device raise `RuntimeError`
+  instead. `:preallocate` and `:memory_fraction` apply to CUDA clients.
 
   ### GPU Runtime Issues
 
@@ -273,6 +311,15 @@ defmodule EXLA do
       devices at the cost of increased latency. **It is recommended to only enable
       this if the input tensors are allocated on host and the computation is
       running on GPU/TPU with a limited amount of memory**
+
+  ## Buffer donation
+
+  You can mark tensors as donatable with `Nx.donatable/1`. When those tensors
+  are passed to `jit/2`, or when both the templates and the live arguments
+  are marked for `compile/3`, EXLA may reuse their buffers for outputs of
+  the same shape and type instead of allocating new device memory.
+  Donated buffers must not be read afterwards. Not supported
+  with sharded execution. See `Nx.donatable/1`.
 
   """
   def jit(function, options \\ []) do
@@ -402,10 +449,22 @@ defmodule EXLA do
   end
 
   @doc """
+  Compiles `function` for `args` and returns the `EXLA.Executable` instead of
+  a callable, so the compiled program can be inspected with
+  `EXLA.Executable.memory_stats/1` and `EXLA.Executable.optimized_hlo/1`.
+  """
+  def to_executable(function, args, options \\ []) do
+    opts = Keyword.merge(options, module_compilation: :to_executable, compiler: EXLA)
+    Nx.Defn.compile(function, args, opts)
+  catch
+    {:executable, executable} -> executable
+  end
+
+  @doc """
   Checks if the compilation of function with args is cached.
 
-  Note that hooks are part of the cache, and
-  therefore they must be included in the options.
+  Note that the `:hooks` option is part of the cache, and
+  therefore it must be included in the options.
 
   ## Examples
 
@@ -451,6 +510,50 @@ defmodule EXLA do
     end
 
     {expr_cache_fun, comp_cache_fun}
+  end
+
+  @doc """
+  Loads a native shared library into the OS process running the VM.
+
+  ## Path
+
+  `path` is a string handed to the system dynamic loader as is, extension
+  included (`.so`, also `.dylib` on macOS). Look up rules are the same as
+  for native dynamic linking loaders (for example, searching through
+  `LD_LIBRARY_PATH`). Therefore, using absolute paths is advised.
+
+  ## Loading semantics
+
+  The library must be loaded **before** EXLA compiles a computation emitting one
+  of the targets it implements. Otherwise compilation fails with an unregistered
+  custom call error. Your application `start/2` callback is a good place for it:
+
+      defmodule MyApp.Application do
+        use Application
+
+        @impl true
+        def start(_type, _args) do
+          :ok = EXLA.load_dylib(Application.app_dir(:my_app, "priv/libmy_custom_calls.so"))
+          Supervisor.start_link([], strategy: :one_for_one, name: MyApp.Supervisor)
+        end
+      end
+
+  The library is never unloaded, since XLA holds on to the registered handlers
+  for as long as the VM runs. Therefore, it is advised that the library is as
+  lightweight as possible.
+
+  ## Errors
+
+  An `ArgumentError` is raised with the message reported by the dynamic loader
+  when the library cannot be opened. The usual causes are a path that does not
+  exist, a library built for a different architecture, and symbols that cannot
+  be resolved.
+
+  This function is only supported on Unix systems (Linux and macOS).
+  """
+  @spec load_dylib(Path.t()) :: :ok
+  def load_dylib(path) when is_binary(path) do
+    EXLA.NIF.load_dylib(path)
   end
 
   @impl true

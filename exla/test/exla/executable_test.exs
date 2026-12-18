@@ -70,8 +70,8 @@ defmodule EXLA.ExecutableTest do
           [Value.add(x, y, s32_typespec())]
         end)
 
-      assert [[t3 = %DeviceBuffer{}]] = Executable.run(exec, [[t1, t2]])
-      assert [[a = %DeviceBuffer{}]] = Executable.run(exec, [[t3, t3]])
+      assert {:ok, [[t3 = %DeviceBuffer{}]]} = Executable.run(exec, [[t1, t2]])
+      assert {:ok, [[a = %DeviceBuffer{}]]} = Executable.run(exec, [[t3, t3]])
 
       assert <<4::32-native>> == DeviceBuffer.read(a)
     end
@@ -138,6 +138,87 @@ defmodule EXLA.ExecutableTest do
     end
   end
 
+  describe "out of memory" do
+    test "build reads the requested size and leaves the limit empty on the host" do
+      error =
+        EXLA.OutOfMemoryError.build(
+          EXLA.Client.fetch!(:host),
+          0,
+          "Out of memory while trying to allocate 117964800 bytes."
+        )
+
+      assert error.requested_bytes == 117_964_800
+      assert error.device_id == 0
+      assert error.limit_bytes == nil
+      assert error.platform == :host
+
+      message = Exception.message(error)
+      assert message =~ "117964800"
+      assert message =~ "smaller batch"
+      assert message =~ "Nx.backend_deallocate/1"
+      assert message =~ "Out of memory while trying to allocate 117964800 bytes."
+      refute message =~ "memory_fraction"
+    end
+
+    test "build keeps a message without a size" do
+      error = EXLA.OutOfMemoryError.build(client(), 0, "Out of memory.")
+
+      assert error.requested_bytes == nil
+      assert Exception.message(error) =~ "Out of memory."
+    end
+
+    test "message formats a struct with no size, no statistics and a negative device id" do
+      error = %EXLA.OutOfMemoryError{
+        requested_bytes: nil,
+        device_id: -1,
+        allocated_bytes: nil,
+        limit_bytes: nil,
+        status_message: "Out of memory.",
+        platform: :host
+      }
+
+      message = Exception.message(error)
+      assert message =~ "Out of memory."
+      refute message =~ "device -1"
+    end
+
+    test "message gives the allocator limit and the CUDA options" do
+      error = %EXLA.OutOfMemoryError{
+        requested_bytes: 1024,
+        device_id: 0,
+        allocated_bytes: 0,
+        limit_bytes: 2048,
+        status_message: "Out of memory.",
+        platform: :cuda
+      }
+
+      message = Exception.message(error)
+      assert message =~ "device 0"
+      assert message =~ "0 bytes of a 2048 byte"
+      assert message =~ ":memory_fraction"
+      assert message =~ "preallocate: false"
+    end
+  end
+
+  describe "introspection" do
+    test "memory stats, optimized program and cost analysis" do
+      executable =
+        compile([s32_typespec(), s32_typespec()], [], [s32_typespec()], fn _, x, y ->
+          [Value.add(x, y, s32_typespec())]
+        end)
+
+      stats = Executable.memory_stats(executable)
+      assert stats.argument_size_in_bytes >= 8
+      assert stats.output_size_in_bytes >= 4
+      assert stats.temp_size_in_bytes >= 0
+
+      assert Executable.optimized_hlo(executable) =~ "HloModule"
+      assert Executable.optimized_hlo(executable) =~ "add"
+
+      assert Executable.cost_analysis(executable)["flops"] == 1.0
+    end
+  end
+
   describe "serialization" do
     test "run" do
       t1 = BinaryBuffer.from_binary(<<1::32-native>>, s32_typespec())
@@ -151,7 +232,7 @@ defmodule EXLA.ExecutableTest do
       dumped = Executable.dump(exec)
       exec = Executable.load(client(), dumped)
 
-      assert [[a = %DeviceBuffer{}]] = EXLA.Executable.run(exec, [[t1, t2]], [])
+      assert {:ok, [[a = %DeviceBuffer{}]]} = EXLA.Executable.run(exec, [[t1, t2]], [])
       assert <<2::32-native>> == DeviceBuffer.read(a)
     end
   end

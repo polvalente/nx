@@ -56,7 +56,7 @@ defmodule Nx.BinaryBackend do
   end
 
   def iota(%{shape: {n}, type: type} = out, 0, _backend_options) do
-    data = for i <- 0..(n - 1), do: number_to_binary(i, type)
+    data = for i <- 0..(n - 1)//1, do: number_to_binary(i, type)
     from_binary(out, data)
   end
 
@@ -77,9 +77,9 @@ defmodule Nx.BinaryBackend do
       |> Enum.reduce(1, &*/2)
 
     data =
-      for _ <- 1..cycles,
-          i <- 0..(dim - 1),
-          _ <- 1..repeat_blocks,
+      for _ <- 1..cycles//1,
+          i <- 0..(dim - 1)//1,
+          _ <- 1..repeat_blocks//1,
           into: "",
           do: number_to_binary(i, type)
 
@@ -102,7 +102,7 @@ defmodule Nx.BinaryBackend do
       |> Tuple.product()
 
     data =
-      for _ <- 1..count, i <- 1..m, j <- 1..n, into: <<>> do
+      for _ <- 1..count//1, i <- 1..m//1, j <- 1..n//1, into: <<>> do
         if i == j, do: one, else: zero
       end
 
@@ -238,41 +238,59 @@ defmodule Nx.BinaryBackend do
   end
 
   defp broadcast_data(%T{shape: old_shape, type: {_, size}} = t, new_shape, axes) do
-    chunk_size = size * Nx.size(old_shape)
-
     new_shape
     |> Tuple.to_list()
-    |> unary_broadcast(0, old_shape, 0, axes, to_binary(t), chunk_size)
+    |> unary_broadcast(0, old_shape, 0, axes, to_binary(t), size)
     |> :erlang.list_to_bitstring()
   end
 
   # Old and new match
-  defp unary_broadcast([dim | dims], axis, old_shape, old_pos, [axis | axes], data, chunk_size)
+  defp unary_broadcast([dim | dims], axis, old_shape, old_pos, [axis | axes], data, size)
        when elem(old_shape, old_pos) == dim do
-    chunk_size = div(chunk_size, dim)
+    chunk_size = size * product_after(old_shape, old_pos)
 
-    for <<chunk::size(^chunk_size)-bitstring <- data>> do
-      unary_broadcast(dims, axis + 1, old_shape, old_pos + 1, axes, chunk, chunk_size)
+    for chunk <- chunks(data, dim, chunk_size) do
+      unary_broadcast(dims, axis + 1, old_shape, old_pos + 1, axes, chunk, size)
     end
   end
 
   # Implicit broadcasting
-  defp unary_broadcast([dim | dims], axis, old_shape, old_pos, [axis | axes], data, chunk_size)
+  defp unary_broadcast([dim | dims], axis, old_shape, old_pos, [axis | axes], data, size)
        when elem(old_shape, old_pos) == 1 do
-    for _ <- 1..dim do
-      unary_broadcast(dims, axis + 1, old_shape, old_pos + 1, axes, data, chunk_size)
+    for _ <- 1..dim//1 do
+      unary_broadcast(dims, axis + 1, old_shape, old_pos + 1, axes, data, size)
     end
   end
 
   # Explicit broadcasting (unmapped axes)
-  defp unary_broadcast([dim | dims], axis, old_shape, old_pos, axes, data, chunk_size) do
-    for _ <- 1..dim do
-      unary_broadcast(dims, axis + 1, old_shape, old_pos, axes, data, chunk_size)
+  defp unary_broadcast([dim | dims], axis, old_shape, old_pos, axes, data, size) do
+    for _ <- 1..dim//1 do
+      unary_broadcast(dims, axis + 1, old_shape, old_pos, axes, data, size)
     end
   end
 
-  defp unary_broadcast([], _axis, _old_shape, _old_pos, [], data, _chunk_size) do
+  defp unary_broadcast([], _axis, _old_shape, _old_pos, [], data, _size) do
     data
+  end
+
+  # The number of elements in the dimensions after pos.
+  defp product_after(shape, pos) do
+    shape |> Tuple.to_list() |> Enum.drop(pos + 1) |> Enum.product()
+  end
+
+  # The number of elements in the dimensions before pos.
+  defp product_before(shape, pos) do
+    shape |> Tuple.to_list() |> Enum.take(pos) |> Enum.product()
+  end
+
+  # Splits data into count chunks of chunk_size bits. It iterates over the count,
+  # so it also works when the count or the chunk size is 0.
+  defp chunks(data, count, chunk_size) do
+    for i <- 0..(count - 1)//1 do
+      offset = i * chunk_size
+      <<_::size(^offset)-bitstring, chunk::size(^chunk_size)-bitstring, _::bitstring>> = data
+      chunk
+    end
   end
 
   ## Shape
@@ -298,7 +316,7 @@ defmodule Nx.BinaryBackend do
     traverse_list = Enum.map(list, &Enum.fetch!(weighted_shape, &1))
 
     data =
-      for <<chunk::size(^chunk_size)-bitstring <- data>> do
+      for chunk <- chunks(data, product_before(shape, min), chunk_size) do
         weighted_traverse(traverse_list, chunk, read_size)
       end
 
@@ -320,10 +338,11 @@ defmodule Nx.BinaryBackend do
 
   ## Pad
 
-  # We ignore the out because we need to recur over the shape
-  # as we transpose and build the rest.
+  # The result is built by padding the last axis and transposing, one axis
+  # at a time, so only the type is used from out.
   @impl true
   def pad(out, t, pad_value, padding_config) do
+    t = as_type(%{t | type: out.type}, t)
     pad_value = %{pad_value | type: out.type} |> as_type(pad_value) |> to_binary()
 
     case t.shape do
@@ -454,7 +473,7 @@ defmodule Nx.BinaryBackend do
       |> reverse_traverse(min, axes)
 
     data =
-      for <<chunk::size(^chunk_size)-bitstring <- data>> do
+      for chunk <- chunks(data, product_before(shape, min), chunk_size) do
         weighted_traverse(traverse, chunk, read_size)
       end
 
@@ -527,13 +546,11 @@ defmodule Nx.BinaryBackend do
         right_batch_item_bits = right_batch_item_length * right_size
 
         <<_::bitstring-size(^left_offset_bits),
-          left_batch_item_binary::bitstring-size(^left_batch_item_bits),
-          _::bitstring>> =
+          left_batch_item_binary::bitstring-size(^left_batch_item_bits), _::bitstring>> =
           left_binary
 
         <<_::bitstring-size(^right_offset_bits),
-          right_batch_item_binary::bitstring-size(^right_batch_item_bits),
-          _::bitstring>> =
+          right_batch_item_binary::bitstring-size(^right_batch_item_bits), _::bitstring>> =
           right_binary
 
         bin_dot(
@@ -554,9 +571,7 @@ defmodule Nx.BinaryBackend do
     {right, right_contract_axes} = bin_dot_transpose_contract_axes(right, contract_axes2)
 
     bin_zip_reduce(left, left_contract_axes, right, right_contract_axes, type, 0, fn
-      lhs, rhs, acc ->
-        res = binary_to_number(lhs, t1) * binary_to_number(rhs, t2) + acc
-        {res, res}
+      lhs, rhs, acc -> binary_to_number(lhs, t1) * binary_to_number(rhs, t2) + acc
     end)
   end
 
@@ -615,39 +630,32 @@ defmodule Nx.BinaryBackend do
   end
 
   def select(%{shape: shape, type: type} = out, pred, on_true, on_false) do
-    %T{type: {_, pred_size} = pred_type} = pred
-    %T{type: {_, left_size} = left_type} = on_true
-    %T{type: {_, right_size} = right_type} = on_false
+    %T{type: pred_type} = pred
+    %T{type: left_type} = on_true
+    %T{type: right_type} = on_false
 
     pred_data = to_binary(pred)
     on_true_data = broadcast_data(on_true, shape)
     on_false_data = broadcast_data(on_false, shape)
 
     data =
-      for i <- 0..(Nx.size(shape) - 1), into: <<>> do
-        pred =
-          match_types [pred_type] do
-            consumed = i * pred_size
-            <<_::size(^consumed)-bitstring, match!(pred, 0), _::bitstring>> = pred_data
-            read!(pred, 0)
+      match_types [pred_type, left_type, right_type] do
+        {data, _, _} =
+          for <<match!(p, 0) <- pred_data>>,
+            reduce: {<<>>, on_true_data, on_false_data} do
+            {acc, <<match!(x, 1), true_rest::bitstring>>, <<match!(y, 2), false_rest::bitstring>>} ->
+              result =
+                if as_boolean(read!(p, 0)) do
+                  read!(x, 1)
+                else
+                  read!(y, 2)
+                end
+
+              {<<acc::bitstring, number_to_binary(result, type)::bitstring>>, true_rest,
+               false_rest}
           end
 
-        result =
-          if pred == 0 do
-            match_types [right_type] do
-              consumed = i * right_size
-              <<_::size(^consumed)-bitstring, match!(x, 0), _::bitstring>> = on_false_data
-              read!(x, 0)
-            end
-          else
-            match_types [left_type] do
-              consumed = i * left_size
-              <<_::size(^consumed)-bitstring, match!(x, 0), _::bitstring>> = on_true_data
-              read!(x, 0)
-            end
-          end
-
-        number_to_binary(result, type)
+        data
       end
 
     from_binary(out, data)
@@ -691,26 +699,24 @@ defmodule Nx.BinaryBackend do
   end
 
   defp element_wise_bin_op(%{shape: shape, type: type} = out, left, right, fun) do
-    %T{type: {_, left_size} = left_type} = left
-    %T{type: {_, right_size} = right_type} = right
+    %T{type: left_type} = left
+    %T{type: right_type} = right
 
-    count = Nx.size(shape)
     left_data = broadcast_data(left, shape)
     right_data = broadcast_data(right, shape)
 
     data =
       match_types [left_type, right_type, type] do
-        for i <- 0..(count - 1), into: <<>> do
-          left_consumed = i * left_size
-          <<_::size(^left_consumed)-bitstring, match!(x, 0), _::bitstring>> = left_data
-          x = read!(x, 0)
+        {data, _} =
+          for <<match!(x, 0) <- left_data>>, reduce: {<<>>, right_data} do
+            {acc, <<match!(y, 1), right_rest::bitstring>>} ->
+              x_val = read!(x, 0)
+              y_val = read!(y, 1)
+              result = <<write!(fun.(type, x_val, y_val), 2)>>
+              {<<acc::bitstring, result::binary>>, right_rest}
+          end
 
-          right_consumed = i * right_size
-          <<_::size(^right_consumed)-bitstring, match!(y, 1), _::bitstring>> = right_data
-          y = read!(y, 1)
-
-          <<write!(fun.(type, x, y), 2)>>
-        end
+        data
       end
 
     from_binary(out, data)
@@ -939,23 +945,34 @@ defmodule Nx.BinaryBackend do
   end
 
   @impl true
-  def ceil(out, tensor), do: element_wise_unary_op(out, tensor, &:math.ceil/1)
+  def ceil(out, tensor) do
+    element_wise_unary_op(out, tensor, fn
+      x when is_number(x) -> :math.ceil(x)
+      x -> x
+    end)
+  end
 
   @impl true
-  def floor(out, tensor), do: element_wise_unary_op(out, tensor, &:math.floor/1)
+  def floor(out, tensor) do
+    element_wise_unary_op(out, tensor, fn
+      x when is_number(x) -> :math.floor(x)
+      x -> x
+    end)
+  end
 
   @impl true
   def negate(out, tensor), do: element_wise_unary_op(out, tensor, &Complex.negate/1)
 
   @impl true
-  def round(out, tensor), do: element_wise_unary_op(out, tensor, &:erlang.round/1)
+  def round(out, tensor) do
+    element_wise_unary_op(out, tensor, fn
+      x when is_number(x) -> :erlang.round(x)
+      x -> x
+    end)
+  end
 
   @impl true
-  def sign(out, tensor), do: element_wise_unary_op(out, tensor, &element_sign/1)
-
-  defp element_sign(n) when n < 0, do: -1
-  defp element_sign(n) when n > 0, do: 1
-  defp element_sign(n), do: n
+  def sign(out, tensor), do: element_wise_unary_op(out, tensor, &Complex.sign/1)
 
   # https://en.wikipedia.org/wiki/Hamming_weight
   # There are algorithms with faster worst case but they are size specific.
@@ -1124,9 +1141,6 @@ defmodule Nx.BinaryBackend do
 
     %T{shape: padded_shape} = padded_t = Nx.pad(t, 0, padding_config)
 
-    single_data_dims = Tuple.delete_at(padded_shape, 0)
-    batch_size = Nx.size(single_data_dims) * input_size
-
     # We will traverse the input tensor exactly the same as we traversed
     # the binary in window_reduce, but the window is equal to the filter
     # size of the kernel plus the channel size of the input tensor
@@ -1168,8 +1182,8 @@ defmodule Nx.BinaryBackend do
             do: Enum.at(filter_groups_with_index, batch_group_index),
             else: filter_groups_with_index
 
-        # Traverse the batch dim first
-        for <<batch::size(^batch_size)-bitstring <- batch_group>>,
+        # Each batch group holds one item of the batch
+        for batch <- [batch_group],
             # Traverse the filters next, this allows us to rebuild
             # the resulting binary correctly
             {filter, feature_group} <- current_filter_group_with_index,
@@ -1187,51 +1201,34 @@ defmodule Nx.BinaryBackend do
             |> weighted_traverse(batch, input_size, offset)
             |> :erlang.list_to_bitstring()
 
-          # The receptive field size of each binary in bytes
+          # The receptive field size of each channel binary in bits
           input_field_size = Nx.size(filter_shape) * input_size
           filter_field_size = Nx.size(filter_shape) * kernel_size
 
-          # For each channel in both filter and input...
-          # The output from a single filter being applied over a window
-          # of the input tensor is the sum of the element-wise products
-          values =
-            for i <- 0..(num_input_channels - 1) do
-              current_input_pos = i * input_field_size
-              current_filter_pos = i * filter_field_size
-              <<_::size(^current_input_pos)-bitstring, input_receptive_field::bitstring>> = window
+          # For each channel in both filter and input, zip-reduce element-wise
+          # products. Cursor-advance fixed-size channel chunks (no i*size scans).
+          {sum, _} =
+            for <<input_receptive_field::size(^input_field_size)-bitstring <- window>>,
+              reduce: {0, filter} do
+              {acc,
+               <<filter_receptive_field::size(^filter_field_size)-bitstring,
+                 filter_rest::bitstring>>} ->
+                channel_sum =
+                  match_types [input_type, kernel_type] do
+                    {channel_sum, _} =
+                      for <<match!(x, 0) <- input_receptive_field>>,
+                        reduce: {0, filter_receptive_field} do
+                        {sum_acc, <<match!(y, 1), y_rest::bitstring>>} ->
+                          {sum_acc + read!(x, 0) * read!(y, 1), y_rest}
+                      end
 
-              <<_::size(^current_filter_pos)-bitstring, filter_receptive_field::bitstring>> =
-                filter
-
-              for j <- 0..(Nx.size(filter_shape) - 1) do
-                x =
-                  match_types [input_type] do
-                    left_consumed = j * input_size
-
-                    <<_::size(^left_consumed)-bitstring, match!(x, 0), _::bitstring>> =
-                      input_receptive_field
-
-                    read!(x, 0)
+                    channel_sum
                   end
 
-                y =
-                  match_types [kernel_type] do
-                    right_consumed = j * kernel_size
-
-                    <<_::size(^right_consumed)-bitstring, match!(y, 0), _::bitstring>> =
-                      filter_receptive_field
-
-                    read!(y, 0)
-                  end
-
-                x * y
-              end
+                {acc + channel_sum, filter_rest}
             end
 
-          values
-          |> List.flatten()
-          |> Enum.reduce(&+/2)
-          |> number_to_binary(output_type)
+          number_to_binary(sum, output_type)
         end
       end
 
@@ -1240,23 +1237,23 @@ defmodule Nx.BinaryBackend do
 
   defp split_into_feature_groups(data, shape, {_, size}, groups) do
     group_size = div(Nx.size(shape) * size, groups)
-    data_size = div(Nx.size(shape) * size, elem(shape, 0))
+    data_size = product_after(shape, 0) * size
 
-    for i <- 0..(groups - 1),
+    for i <- 0..(groups - 1)//1,
         offset = group_size * i,
         <<_::size(^offset)-bitstring, data_group::size(^group_size)-bitstring, _::bitstring>> =
           data,
-        <<out_data::size(^data_size)-bitstring <- data_group>>,
+        out_data <- chunks(data_group, div(elem(shape, 0), groups), data_size),
         do: {out_data, i}
   end
 
   defp split_into_batch_groups(data, shape, {_, size}, groups) do
-    item_size = div(Nx.size(shape) * size, elem(shape, 0))
+    item_size = product_after(shape, 0) * size
     num_groups = div(elem(shape, 0), groups)
 
     output_batch_groups =
-      for i <- 0..(num_groups - 1),
-          j <- 0..(groups - 1) do
+      for i <- 0..(num_groups - 1)//1,
+          j <- 0..(groups - 1)//1 do
         offset = (i + j * num_groups) * item_size
         <<_::size(^offset)-bitstring, item::size(^item_size)-bitstring, _::bitstring>> = data
         item
@@ -1321,9 +1318,7 @@ defmodule Nx.BinaryBackend do
   def all(out, %{type: type} = tensor, opts) do
     data =
       bin_reduce(tensor, out.type, 1, opts, fn bin, acc ->
-        res = if binary_to_number(bin, type) != 0, do: acc, else: 0
-
-        {res, res}
+        if binary_to_number(bin, type) != 0, do: acc, else: 0
       end)
 
     from_binary(out, data)
@@ -1333,8 +1328,7 @@ defmodule Nx.BinaryBackend do
   def any(out, %{type: type} = tensor, opts) do
     data =
       bin_reduce(tensor, out.type, 0, opts, fn bin, acc ->
-        res = if binary_to_number(bin, type) != 0, do: 1, else: acc
-        {res, res}
+        if binary_to_number(bin, type) != 0, do: 1, else: acc
       end)
 
     from_binary(out, data)
@@ -1344,8 +1338,7 @@ defmodule Nx.BinaryBackend do
   def sum(out, %{type: type} = tensor, opts) do
     data =
       bin_reduce(tensor, out.type, 0, opts, fn bin, acc ->
-        res = binary_to_number(bin, type) + acc
-        {res, res}
+        binary_to_number(bin, type) + acc
       end)
 
     from_binary(out, data)
@@ -1355,8 +1348,7 @@ defmodule Nx.BinaryBackend do
   def product(out, %{type: type} = tensor, opts) do
     data =
       bin_reduce(tensor, out.type, 1, opts, fn bin, acc ->
-        res = binary_to_number(bin, type) * acc
-        {res, res}
+        binary_to_number(bin, type) * acc
       end)
 
     from_binary(out, data)
@@ -1365,10 +1357,8 @@ defmodule Nx.BinaryBackend do
   @impl true
   def reduce_max(out, %{type: type} = tensor, opts) do
     data =
-      bin_reduce(tensor, out.type, :first, opts, fn bin, acc ->
-        val = binary_to_number(bin, type)
-        res = if acc == :first, do: val, else: non_finite_max(acc, val)
-        {res, res}
+      bin_reduce(tensor, out.type, limit(Nx.Type.min_binary(type), type), opts, fn bin, acc ->
+        non_finite_max(acc, binary_to_number(bin, type))
       end)
 
     from_binary(out, data)
@@ -1385,10 +1375,8 @@ defmodule Nx.BinaryBackend do
   @impl true
   def reduce_min(out, %{type: type} = tensor, opts) do
     data =
-      bin_reduce(tensor, out.type, :first, opts, fn bin, acc ->
-        val = binary_to_number(bin, type)
-        res = if acc == :first, do: val, else: non_finite_min(acc, val)
-        {res, res}
+      bin_reduce(tensor, out.type, limit(Nx.Type.max_binary(type), type), opts, fn bin, acc ->
+        non_finite_min(acc, binary_to_number(bin, type))
       end)
 
     from_binary(out, data)
@@ -1426,7 +1414,7 @@ defmodule Nx.BinaryBackend do
         :low -> &non_finite_lt/2
       end
 
-    argmin_or_max(out, tensor, comparator, opts[:axis])
+    argmin_or_max(out, tensor, comparator, opts[:axis], &Nx.Type.max_binary/1)
   end
 
   @impl true
@@ -1437,26 +1425,34 @@ defmodule Nx.BinaryBackend do
         :low -> &non_finite_gt/2
       end
 
-    argmin_or_max(out, tensor, comparator, opts[:axis])
+    argmin_or_max(out, tensor, comparator, opts[:axis], &Nx.Type.min_binary/1)
   end
 
-  defp argmin_or_max(out, %{type: type} = tensor, comparator, axis) do
+  # Starts from the limit of the type at index 0, so an empty axis gives 0.
+  defp argmin_or_max(out, %{type: type} = tensor, comparator, axis, limit_binary) do
     opts = if axis, do: [axes: [axis]], else: []
+    acc = {0, limit(limit_binary.(type), type), 0}
 
     data =
-      bin_reduce(tensor, out.type, {0, :first, -1}, opts, fn
-        bin, {i, cur_extreme_x, cur_extreme_i} ->
+      bin_reduce(
+        tensor,
+        out.type,
+        acc,
+        opts,
+        fn bin, {i, cur_extreme_x, cur_extreme_i} ->
           x = binary_to_number(bin, type)
 
-          if cur_extreme_x == :first or x == :nan or comparator.(x, cur_extreme_x) do
-            {i, {i + 1, x, i}}
-          else
-            {cur_extreme_i, {i + 1, cur_extreme_x, cur_extreme_i}}
-          end
-      end)
+          if x == :nan or comparator.(x, cur_extreme_x),
+            do: {i + 1, x, i},
+            else: {i + 1, cur_extreme_x, cur_extreme_i}
+        end,
+        &elem(&1, 2)
+      )
 
     from_binary(out, data)
   end
+
+  defp limit(binary, type), do: binary_to_number(binary, type)
 
   @impl true
   def reduce(out, tensor, acc, opts, fun) do
@@ -1464,8 +1460,7 @@ defmodule Nx.BinaryBackend do
 
     data =
       bin_reduce(tensor, out.type, acc, opts, fn bin, acc ->
-        res = fun.(from_binary(each, bin), acc)
-        {res, res}
+        fun.(from_binary(each, bin), acc)
       end)
 
     from_binary(out, data)
@@ -1607,8 +1602,8 @@ defmodule Nx.BinaryBackend do
     %T{type: {_, source_size} = source_type} = source
     source_data = to_binary(source)
 
-    output_windows =
-      for {anchor, i} <- Enum.with_index(input_anchors) do
+    {output_windows, _} =
+      Enum.map_reduce(input_anchors, source_data, fn anchor, source_rest ->
         offset = weighted_offset(input_weighted_shape, anchor)
 
         window =
@@ -1639,14 +1634,10 @@ defmodule Nx.BinaryBackend do
         padded_absolute_index = Enum.zip_with(anchor, offset_from_anchor, &+/2)
         absolute_index = Enum.zip_with(padded_absolute_index, low_pads, &-/2)
 
-        source_consumed = i * source_size
-
-        <<_::size(^source_consumed)-bitstring, from_source::size(^source_size)-bitstring,
-          _::bitstring>> = source_data
-
+        <<from_source::size(^source_size)-bitstring, source_rest::bitstring>> = source_rest
         source_value = binary_to_number(from_source, source_type)
-        {source_value, absolute_index}
-      end
+        {{source_value, absolute_index}, source_rest}
+      end)
 
     # Filter out indices that fall in the padding region (outside original tensor bounds)
     output_windows =
@@ -1739,12 +1730,12 @@ defmodule Nx.BinaryBackend do
         |> aggregate_axes([1], indices_shape, elem(indices.type, 1))
 
       updates_binary = to_binary(updates)
-      updates_count = updates_shape |> Tuple.product() |> div(elem(updates_shape, 0))
+      updates_count = product_after(updates_shape, 0)
       updates_chunk = updates_count * updates_size
       target_chunk = updates_count * target_size
 
       updates_list =
-        for <<x::bitstring-size(^updates_chunk) <- updates_binary>> do
+        for x <- chunks(updates_binary, elem(updates_shape, 0), updates_chunk) do
           binary_to_list(x, updates.type)
         end
 
@@ -1781,8 +1772,7 @@ defmodule Nx.BinaryBackend do
             before_slice_size = current - previous
 
             <<before_offset::bitstring-size(^before_slice_size),
-              current_bitstring::bitstring-size(^target_chunk),
-              to_traverse::bitstring>> =
+              current_bitstring::bitstring-size(^target_chunk), to_traverse::bitstring>> =
               to_traverse
 
             updated_elements =
@@ -1823,22 +1813,9 @@ defmodule Nx.BinaryBackend do
     min = binary_to_number(to_binary(min), min.type)
     max = binary_to_number(to_binary(max), max.type)
 
-    comparison_fn = fn x ->
-      clipped_min =
-        if element_greater(nil, x, min) == 1 do
-          x
-        else
-          min
-        end
+    clip_fn = fn x -> element_min(nil, element_max(nil, x, min), max) end
 
-      if element_less(nil, clipped_min, max) == 1 do
-        clipped_min
-      else
-        max
-      end
-    end
-
-    out_data = binary_to_binary(in_data, tensor.type, out.type, comparison_fn)
+    out_data = binary_to_binary(in_data, tensor.type, out.type, clip_fn)
     from_binary(out, out_data)
   end
 
@@ -1860,9 +1837,8 @@ defmodule Nx.BinaryBackend do
     start_indices = clamp_indices(start_indices, shape, lengths)
 
     if hd(strides) == 1 and top_dimension_slice?(tuple_size(shape), shape, output_shape) do
-      length = Nx.size(output_shape) * size
-      offset = div(length, elem(output_shape, 0)) * hd(start_indices)
-      bitstring_part(data, offset, length)
+      row_size = product_after(output_shape, 0) * size
+      bitstring_part(data, row_size * hd(start_indices), row_size * elem(output_shape, 0))
     else
       # Anchored around the start indices
       weighted_shape = weighted_shape(shape, size, output_shape)
@@ -1953,11 +1929,10 @@ defmodule Nx.BinaryBackend do
 
     indices_rank = tuple_size(indices_shape)
     indices_depth = elem(indices_shape, indices_rank - 1)
-    indices_count = Tuple.product(indices_shape)
     last_dim_bin_size = indices_depth * indices_size
 
     data = to_binary(tensor)
-    count = div(Tuple.product(out.shape), div(indices_count, indices_depth))
+    count = product_after(out.shape, indices_rank - 2)
 
     new_data =
       for <<bin::size(^last_dim_bin_size)-bitstring <- to_binary(indices)>>, into: <<>> do
@@ -2089,7 +2064,7 @@ defmodule Nx.BinaryBackend do
                 %Complex{re: re} ->
                   number_to_binary(trunc(re), output_type)
 
-                _ when is_number(x) ->
+                x when is_number(x) ->
                   number_to_binary(trunc(x), output_type)
 
                 :nan ->
@@ -2135,7 +2110,7 @@ defmodule Nx.BinaryBackend do
               {_, :nan} -> false
               {:infinity, _} -> true
               {_, :infinity} -> false
-              {a, b} -> a >= b
+              {a, b} when is_number(a) and is_number(b) -> a >= b
             end
           end
 
@@ -2149,7 +2124,7 @@ defmodule Nx.BinaryBackend do
               {_, :nan} -> true
               {:infinity, _} -> false
               {_, :infinity} -> true
-              {a, b} -> a <= b
+              {a, b} when is_number(a) and is_number(b) -> a <= b
             end
           end
       end
@@ -2272,9 +2247,9 @@ defmodule Nx.BinaryBackend do
 
     output_axes =
       Enum.map(0..last, fn
+        i when i < axis -> i
         ^axis -> last
-        ^last -> axis
-        ax -> ax
+        i -> i - 1
       end)
 
     transpose(out, permuted_output, output_axes)
@@ -2372,7 +2347,7 @@ defmodule Nx.BinaryBackend do
 
   ## Binary reducers
 
-  defp bin_reduce(tensor, type, acc, opts, fun) do
+  defp bin_reduce(tensor, type, acc, opts, fun, finish \\ & &1) do
     %T{type: {_, size}, shape: shape} = tensor
 
     view =
@@ -2383,12 +2358,23 @@ defmodule Nx.BinaryBackend do
       end
 
     for axis <- view, into: <<>> do
-      {result, _} =
-        for <<bin::size(^size)-bitstring <- axis>>, reduce: {<<>>, acc} do
-          {_, acc} -> fun.(bin, acc)
-        end
+      axis |> bin_reduce_axis(size, acc, fun) |> finish.() |> scalar_to_binary!(type)
+    end
+  end
 
-      scalar_to_binary!(result, type)
+  # Folds fun over the elements of an axis. An empty axis gives the initial accumulator.
+  defp bin_reduce_axis(axis, size, acc, fun) do
+    case axis do
+      <<b1::size(^size)-bitstring, b2::size(^size)-bitstring, b3::size(^size)-bitstring,
+        b4::size(^size)-bitstring, rest::bitstring>> ->
+        acc = fun.(b4, fun.(b3, fun.(b2, fun.(b1, acc))))
+        bin_reduce_axis(rest, size, acc, fun)
+
+      <<b::size(^size)-bitstring, rest::bitstring>> ->
+        bin_reduce_axis(rest, size, fun.(b, acc), fun)
+
+      <<>> ->
+        acc
     end
   end
 
@@ -2399,22 +2385,27 @@ defmodule Nx.BinaryBackend do
     v1 = aggregate_axes(to_binary(t1), axes1, t1.shape, s1)
     v2 = aggregate_axes(to_binary(t2), axes2, t2.shape, s2)
 
-    for b1 <- v1, b2 <- v2 do
-      {bin, _acc} = bin_zip_reduce_axis(b1, b2, s1, s2, <<>>, acc, fun)
-      scalar_to_binary!(bin, type)
+    for b1 <- v1, b2 <- v2, into: <<>> do
+      b1 |> bin_zip_reduce_axis(b2, s1, s2, acc, fun) |> scalar_to_binary!(type)
     end
   end
 
-  # Helper for reducing down a single axis over two tensors,
-  # returning tensor data and a final accumulator.
-  defp bin_zip_reduce_axis(<<>>, <<>>, _s1, _s2, bin, acc, _fun),
-    do: {bin, acc}
+  # Folds fun over the pairs of elements of two axes. Empty axes give the initial accumulator.
+  defp bin_zip_reduce_axis(b1, b2, s1, s2, acc, fun) do
+    case {b1, b2} do
+      {<<x1::size(^s1)-bitstring, x2::size(^s1)-bitstring, x3::size(^s1)-bitstring,
+         x4::size(^s1)-bitstring, rest1::bitstring>>,
+       <<y1::size(^s2)-bitstring, y2::size(^s2)-bitstring, y3::size(^s2)-bitstring,
+         y4::size(^s2)-bitstring, rest2::bitstring>>} ->
+        acc = fun.(x4, y4, fun.(x3, y3, fun.(x2, y2, fun.(x1, y1, acc))))
+        bin_zip_reduce_axis(rest1, rest2, s1, s2, acc, fun)
 
-  defp bin_zip_reduce_axis(b1, b2, s1, s2, _bin, acc, fun) do
-    <<x::size(^s1)-bitstring, rest1::bitstring>> = b1
-    <<y::size(^s2)-bitstring, rest2::bitstring>> = b2
-    {bin, acc} = fun.(x, y, acc)
-    bin_zip_reduce_axis(rest1, rest2, s1, s2, bin, acc, fun)
+      {<<x::size(^s1)-bitstring, rest1::bitstring>>, <<y::size(^s2)-bitstring, rest2::bitstring>>} ->
+        bin_zip_reduce_axis(rest1, rest2, s1, s2, fun.(x, y, acc), fun)
+
+      {<<>>, <<>>} ->
+        acc
+    end
   end
 
   ## Conversion helpers
@@ -2500,10 +2491,10 @@ defmodule Nx.BinaryBackend do
   ## Aggregation helpers
 
   defp aggregate_axes(binary, axes, shape, size) do
-    {chunk_size, read_size, path} = aggregate_axes(axes, shape, size)
+    {count, chunk_size, read_size, path} = aggregate_axes(axes, shape, size)
 
     view =
-      for <<chunk::size(^chunk_size)-bitstring <- binary>> do
+      for chunk <- chunks(binary, count, chunk_size) do
         weighted_traverse(path, chunk, read_size)
       end
 
@@ -2526,8 +2517,16 @@ defmodule Nx.BinaryBackend do
     {reverse_pos, read_size} =
       aggregate_read(reverse_pos, tuple_size(shape) - 1, Enum.reverse(axes), size)
 
-    path = Enum.reverse(reverse_pre, [(&:erlang.list_to_bitstring/1) | Enum.reverse(reverse_pos)])
-    {chunk_size, read_size, path}
+    path =
+      case reverse_pos do
+        [] ->
+          Enum.reverse(reverse_pre)
+
+        _ ->
+          Enum.reverse(reverse_pre, [(&:erlang.list_to_bitstring/1) | Enum.reverse(reverse_pos)])
+      end
+
+    {product_before(shape, min), chunk_size, read_size, path}
   end
 
   defp aggregate_path([pair | shape], [i | axes], i, pre, pos),
@@ -2538,10 +2537,10 @@ defmodule Nx.BinaryBackend do
 
   defp aggregate_path([], [], _i, pre, pos), do: {pre, pos}
 
-  defp aggregate_read([{axis, weight} | shape], i, [i | axis], _size),
-    do: aggregate_read(shape, i - 1, axis, axis * weight)
+  defp aggregate_read([{dim, weight} | shape], i, [i | axes], _size),
+    do: aggregate_read(shape, i - 1, axes, dim * weight)
 
-  defp aggregate_read(shape, _i, _axis, size),
+  defp aggregate_read(shape, _i, _axes, size),
     do: {shape, size}
 
   ## Weighted shapes
@@ -2611,15 +2610,8 @@ defmodule Nx.BinaryBackend do
   end
 
   defp weighted_traverse(dim, dim_size, dims, data, read_size, offset) do
-    head = weighted_traverse(dims, data, read_size, offset)
-
-    case dim do
-      1 ->
-        [head]
-
-      _ ->
-        <<_::size(^dim_size)-bitstring, data::bitstring>> = data
-        [head | weighted_traverse(dim - 1, dim_size, dims, data, read_size, offset)]
+    for i <- 0..(dim - 1)//1 do
+      weighted_traverse(dims, data, read_size, offset + i * dim_size)
     end
   end
 
@@ -2639,13 +2631,13 @@ defmodule Nx.BinaryBackend do
   defp make_anchors([], [], _window, _dilations, anchors), do: anchors
 
   defp make_anchors([dim | shape], [s | strides], [w | window], [dil | dilation], :init) do
-    dims = for i <- 0..(dim - 1), rem(i, s) == 0 and i + (w - 1) * dil < dim, do: [i]
+    dims = for i <- 0..(dim - 1)//1, rem(i, s) == 0 and i + (w - 1) * dil < dim, do: [i]
     make_anchors(shape, strides, window, dilation, dims)
   end
 
   defp make_anchors([dim | shape], [s | strides], [w | window], [dil | dilation], anchors) do
     anchors =
-      for i <- 0..(dim - 1),
+      for i <- 0..(dim - 1)//1,
           rem(i, s) == 0 and i + (w - 1) * dil < dim,
           anchor <- anchors,
           do: anchor ++ [i]
@@ -2679,6 +2671,6 @@ defmodule Nx.BinaryBackend do
   end
 
   defp bitstring_copy(bitstring, n) do
-    for _ <- 1..n, into: <<>>, do: bitstring
+    for _ <- 1..n//1, into: <<>>, do: bitstring
   end
 end

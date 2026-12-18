@@ -1,5 +1,66 @@
 # Changelog
 
+## Unreleased
+
+### Enhancements
+
+  * Add `EXLA.OutOfMemoryError`, raised when a program runs out of memory while it executes. It carries the requested size, the device, the memory EXLA holds and the original message
+
+### Backwards incompatible changes
+
+  * Running a program that runs out of memory raises `EXLA.OutOfMemoryError` instead of `RuntimeError`
+  * `EXLA.Executable.run/3` returns `{:error, code, message}` instead of `{:error, message}`, where `code` is the lowercase name of the status, such as `:resource_exhausted`
+
+## v1.1.0 (2026-11-27)
+
+### Enhancements
+
+  * Add `EXLA.to_executable/3` to compile a function and return the executable without running it
+  * Add `EXLA.Executable.memory_stats/1`, `optimized_hlo/1` and `cost_analysis/1` to inspect a compiled executable
+  * Lower metadata nodes with a `barrier: true` key to optimization barriers
+
+### Bug fixes
+
+  * Do not donate the inputs of eager `EXLA.Backend` operations, which raised for donatable tensors passed to operations that change their shape
+  * Compile every `Nx.block/4` body on its own instead of sharing one compiled body between blocks with the same struct and argument shapes
+  * Support f16 in `Nx.LinAlg.triangular_solve/3` on CUDA, which raised "Invalid type for triangular solve"
+
+## v1.0.0 (2026-09-10)
+
+### Enhancements
+
+  * Add `EXLA.load_dylib/1` for loading custom call libraries
+  * Support custom call MLIR attributes
+  * Support container arguments in `shard_jit` input shardings
+  * Support `runtime_raise` inside `defn`
+  * Rename hooks to `io_call`; buffer donation is now handled by `Nx.Defn` instead of EXLA
+
+### Bug fixes
+
+  * Use the per-partition device id when preparing `shard_jit` input buffers
+  * Restore the `OutputBuffer` default constructor for the CUDA callback path
+  * Install `libexla.so` atomically to avoid corrupting processes that have it memory-mapped
+  * Return the modified tensor expression from the cache computation for `:hooks`
+
+## v0.13.1 (2026-08-10)
+
+### Bug fixes
+
+* Update to latest Nx to resolve bug (#1804)
+
+## v0.13.0 (2026-07-17)
+
+### Enhancements
+
+  * Update to latest Nx
+  * Add `:pjrt_plugin` platform for loading external PJRT plugins via `:device_type` and `:plugin_path`
+  * Implement hooks via host callback without outfeed
+  * Add backend documentation guides
+
+### Bug fixes
+
+  * Mitigate false positives on the recompilation check
+
 ## v0.12.0 (2026-05-15)
 
 ### Enhancements

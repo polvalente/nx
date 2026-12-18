@@ -22,7 +22,9 @@ defmodule EXLA.Executable do
   @doc """
   Runs the given executable with a list of lists as inputs and the given options.
 
-  Works across nodes.
+  Returns `{:ok, results}` or `{:error, code, message}`, where `code` is the
+  lowercase name of the status the runtime failed with, such as
+  `:resource_exhausted` when the device runs out of memory. Works across nodes.
   """
   def run(executable, inputs, options \\ [])
 
@@ -47,8 +49,15 @@ defmodule EXLA.Executable do
     callback_server_pid = Keyword.get(options, :callback_server_pid)
     inputs = prepare_runtime_callback_inputs(inputs, callback_server_pid)
 
-    for data_and_device_id <- run(client, ref, device_id, inputs, options) do
-      decompose_output(data_and_device_id, output_typespecs, client, mesh)
+    case run(client, ref, device_id, inputs, options) do
+      {:error, code, message} ->
+        {:error, code, IO.iodata_to_binary(message)}
+
+      results ->
+        {:ok,
+         for data_and_device_id <- results do
+           decompose_output(data_and_device_id, output_typespecs, client, mesh)
+         end}
     end
   end
 
@@ -99,6 +108,34 @@ defmodule EXLA.Executable do
 
   def dump(%Executable{ref: ref} = executable) do
     :erpc.call(node(ref), __MODULE__, :dump, [executable])
+  end
+
+  @doc """
+  Returns the memory the compiled executable needs, in bytes, as reported
+  by the runtime after buffer assignment. The `:temp_size_in_bytes` entry is
+  the peak scratch memory of the program, excluding arguments and outputs.
+  """
+  def memory_stats(%Executable{ref: ref}) do
+    EXLA.NIF.get_compiled_memory_stats(ref)
+  end
+
+  @doc """
+  Returns the optimized HLO of the compiled executable as text.
+  """
+  def optimized_hlo(%Executable{ref: ref}) do
+    EXLA.NIF.get_optimized_hlo(ref)
+  end
+
+  @doc """
+  Returns the runtime estimate of what the compiled executable costs.
+
+  The keys are the names the runtime uses, such as `"flops"`,
+  `"transcendentals"` and `"bytes accessed"`, with a breakdown per
+  argument and output. The values are estimates made from the optimized
+  program, not measurements.
+  """
+  def cost_analysis(%Executable{ref: ref}) do
+    EXLA.NIF.get_cost_analysis(ref)
   end
 
   @doc """

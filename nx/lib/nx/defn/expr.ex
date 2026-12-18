@@ -39,7 +39,7 @@ defmodule Nx.Defn.Expr do
 
     * `while(initial, condition, body)`
 
-    * `attach_token(token(%Nx.Defn.Token{}), expr)`
+    * `io_call(data, callback_spec)`
 
     * `runtime_call(out, tensor_or_container, opts, fun)`
 
@@ -97,6 +97,10 @@ defmodule Nx.Defn.Expr do
   it will be used to annotate the metadata when inspected.
   Otherwise the metadata node does not appear during
   inspection.
+
+  A `barrier: true` key asks compilers to keep the computations
+  before and after the node from being merged or reordered across
+  it. Compilers without such a mechanism ignore the key.
   """
   def metadata(expr, metadata) when is_map(metadata) do
     case to_container_expr(expr) do
@@ -170,9 +174,17 @@ defmodule Nx.Defn.Expr do
 
       zero =
         Composite.traverse(last, fn leaf ->
-          vectorized_axes = Nx.to_tensor(leaf).vectorized_axes
+          %T{vectorized_axes: vectorized_axes, shape: shape} = leaf = Nx.to_tensor(leaf)
 
-          Nx.broadcast(0, Nx.devectorize(leaf).shape) |> Nx.vectorize(vectorized_axes)
+          if vectorized_axes == [] do
+            Nx.broadcast(0, shape)
+          else
+            Nx.revectorize(
+              Nx.broadcast(0, Nx.devectorize(leaf, keep_names: false).shape),
+              vectorized_axes,
+              target_shape: shape
+            )
+          end
         end)
 
       # here we build the `other` clauses into a remaining cond that also contains `last`.
@@ -420,49 +432,58 @@ defmodule Nx.Defn.Expr do
     out
   end
 
-  defp expr_block(struct, in_args, fun) do
-    {args, opts} = Enum.split_while(in_args, &(not is_list(&1)))
-    params = Enum.with_index(args, &parameter/2)
-
-    case apply(fun, [struct | params ++ opts]) do
-      %{data: %{context: context}} = res ->
-        expr(res, context, :block, [struct, in_args, res, fun])
-
-      t when is_tuple(t) ->
-        context = elem(t, 0).data.context
-        out = tuple_out(tuple_size(t))
-        tuple(expr(out, context, :block, [struct, in_args, t, fun]), Tuple.to_list(t))
-    end
-  end
-
   ## Nx.Defn AST callbacks
 
   @doc false
   def id(), do: make_ref()
 
   @doc false
-  def add_hook(token, expr, name, function) do
-    expr = to_container_expr(expr)
-    token = Nx.Defn.Token.add_hook(token, expr, name, function)
-    {token, expr}
+  def io_call(tensor_or_container, callback_spec) do
+    tensor_expr =
+      Composite.traverse(tensor_or_container, fn
+        %T{} = t -> to_expr(t)
+        other -> other
+      end)
+
+    [%T{data: %Expr{context: context}} | _] =
+      Composite.flatten_list([tensor_expr])
+
+    # Records the order in which io_calls are defined, so compilers can
+    # keep that order for calls with no data dependency
+    ref = System.unique_integer([:monotonic])
+    user_template = Nx.to_template(tensor_or_container)
+    leaf_count = Composite.reduce(user_template, 0, fn _, acc -> acc + 1 end)
+
+    root_type =
+      case user_template do
+        %T{} = template -> template
+        _ -> tuple_out(leaf_count)
+      end
+
+    root =
+      expr(root_type, context, :io_call, [
+        tensor_expr,
+        callback_spec,
+        user_template,
+        ref
+      ])
+
+    io_call_data_from_root(root, user_template, context)
   end
 
-  @doc false
-  def attach_token(%T{data: %{op: :token}} = token, expr) do
-    Composite.traverse(expr, fn tensor ->
-      expr = to_expr(tensor)
-      expr(expr, expr.data.context, :attach_token, [token, expr])
-    end)
-  end
+  defp io_call_data_from_root(root, %T{}, _context), do: root
 
-  def attach_token(%Nx.Defn.Token{} = token, expr) do
-    # We first create an expression to store the token
-    # so we have a shared ID to avoid multiple traversals.
-    # The size of the tuple is not used, but the amount of
-    # hooks is a good indicator.
-    size = length(token.hooks)
-    token = expr(%T{shape: {}, type: {:tuple, size}, names: []}, nil, :token, [token])
-    attach_token(token, expr)
+  defp io_call_data_from_root(root, user_template, context) do
+    {container_expr, _} =
+      Composite.traverse(user_template, {0, root}, fn
+        %T{} = template, {i, root} ->
+          {expr(template, context, :elem, [root, i]), {i + 1, root}}
+
+        other, acc ->
+          {other, acc}
+      end)
+
+    container_expr
   end
 
   @doc false
@@ -696,7 +717,10 @@ defmodule Nx.Defn.Expr do
           body =
             Enum.reduce(internal_unroll, arg, fn index, acc ->
               next = Nx.add(index_param, step * index)
-              body = condition_body.(:body, {{next, generator_param}, acc}) |> to_container_expr()
+
+              body =
+                condition_body.(:body, {{next, generator_param}, acc}) |> to_container_expr()
+
               index == 0 and compatible_while!(file, line, initial, body)
               body
             end)
@@ -712,7 +736,9 @@ defmodule Nx.Defn.Expr do
       end
 
     Enum.reduce(external, result, fn index, acc ->
-      body = condition_body.(:body, {{index, generator}, acc}) |> to_container_expr()
+      body =
+        condition_body.(:body, {{index, generator}, acc}) |> to_container_expr()
+
       index == external.first and compatible_while!(file, line, initial, body)
       body
     end)
@@ -809,7 +835,126 @@ defmodule Nx.Defn.Expr do
 
   @impl true
   def block(struct, _output \\ nil, in_args, fun) do
-    expr_block(struct, in_args, fun)
+    {args, opts} = Enum.split_while(in_args, &(not is_list(&1)))
+
+    # An argument is a tensor or a container of tensors. The tensors inside a
+    # container become block inputs in traversal order.
+    {args, parent_context} =
+      Enum.map_reduce(args, nil, fn arg, acc ->
+        Composite.traverse(arg, acc, fn tensor, acc ->
+          expr = to_expr(tensor)
+          {expr, merge_context!(expr, acc)}
+        end)
+      end)
+
+    # Nodes store devectorized tensors, so the body is traced on the
+    # vectorized view and the result is vectorized again on the way out.
+    vectorized_axes = args |> Composite.flatten_list() |> Enum.map(& &1.vectorized_axes)
+    devectorized_args = Enum.map(args, fn arg -> Composite.traverse(arg, &Nx.devectorize/1) end)
+    in_args = devectorized_args ++ opts
+
+    # The body gets its own context, so an operation that mixes a parameter
+    # with a tensor from the enclosing scope fails when the block is built.
+    # Compilers run the body as a function of its arguments alone and cannot
+    # reach such a tensor.
+    body_context = new_context(:block)
+
+    {params, _} =
+      Enum.map_reduce(devectorized_args, 0, fn arg, pos ->
+        Composite.traverse(arg, pos, fn tensor, pos ->
+          {parameter(tensor, body_context, pos), pos + 1}
+        end)
+      end)
+
+    vectorized_params = revectorize_block_args(params, vectorized_axes)
+    traced = apply(fun, [struct | vectorized_params ++ opts])
+
+    # A tensor from the enclosing scope returned as is would bypass the check
+    # above. Outside a trace the arguments have no context to compare with.
+    if parent_context != nil do
+      Composite.reduce(traced, nil, fn %{data: %{context: traced_context}}, acc ->
+        if traced_context == parent_context do
+          raise ArgumentError,
+                "the function given to Nx.block returned a tensor from the enclosing scope. " <>
+                  "Every tensor the function uses must be given as one of the block arguments"
+        end
+
+        acc
+      end)
+    end
+
+    out_vectorized_axes = [traced] |> Composite.flatten_list() |> Enum.map(& &1.vectorized_axes)
+    fun = vectorized_block_fun(fun, args, opts, vectorized_axes)
+
+    case Composite.traverse(traced, &Nx.devectorize/1) do
+      %{} = res ->
+        res
+        |> expr(parent_context, :block, [struct, in_args, res, fun])
+        |> revectorize_block_result(out_vectorized_axes)
+
+      t when is_tuple(t) ->
+        out = tuple_out(tuple_size(t))
+        node = expr(out, parent_context, :block, [struct, in_args, t, fun])
+        revectorize_block_result(tuple(node, Tuple.to_list(t)), out_vectorized_axes)
+    end
+  end
+
+  defp vectorize_axes(tensor, []), do: tensor
+  defp vectorize_axes(tensor, axes), do: Nx.vectorize(tensor, axes)
+
+  # Vectorizes the tensors inside the block arguments again, one list of axes
+  # per tensor in traversal order.
+  defp revectorize_block_args(args, vectorized_axes) do
+    {args, []} =
+      Enum.map_reduce(args, vectorized_axes, fn arg, axes ->
+        Composite.traverse(arg, axes, fn tensor, [tensor_axes | rest] ->
+          {vectorize_axes(tensor, tensor_axes), rest}
+        end)
+      end)
+
+    args
+  end
+
+  defp vectorized_block_fun(fun, args, opts, vectorized_axes) do
+    if Enum.all?(vectorized_axes, &(&1 == [])) do
+      fun
+    else
+      args_count = length(args)
+      arity = args_count + length(opts)
+
+      block_fun(arity, fn struct, all_args ->
+        {args, opts} = Enum.split(all_args, args_count)
+        args = revectorize_block_args(args, vectorized_axes)
+        fun |> apply([struct | args ++ opts]) |> Composite.traverse(&Nx.devectorize/1)
+      end)
+    end
+  end
+
+  # Builds a block callback of the given arity from a function that receives the
+  # struct and the list of arguments.
+  @doc false
+  def block_fun(arity, body)
+
+  for arity <- 0..253 do
+    args = Macro.generate_arguments(arity, __MODULE__)
+
+    def block_fun(unquote(arity), body) do
+      fn struct, unquote_splicing(args) -> body.(struct, [unquote_splicing(args)]) end
+    end
+  end
+
+  def block_fun(arity, _body) do
+    raise ArgumentError,
+          "blocks support up to 253 arguments, got: #{arity}"
+  end
+
+  defp revectorize_block_result(result, out_vectorized_axes) do
+    {result, []} =
+      Composite.traverse(result, out_vectorized_axes, fn tensor, [vectorized_axes | rest] ->
+        {vectorize_axes(tensor, vectorized_axes), rest}
+      end)
+
+    result
   end
 
   @impl true
@@ -1056,7 +1201,12 @@ defmodule Nx.Defn.Expr do
   @impl true
   def reshape(out, tensor) do
     tensor = to_expr(tensor)
-    expr(out, tensor.data.context, :reshape, [tensor])
+
+    if c = maybe_constant(tensor) do
+      constant(out, c)
+    else
+      expr(out, tensor.data.context, :reshape, [tensor])
+    end
   end
 
   @impl true
@@ -1229,12 +1379,14 @@ defmodule Nx.Defn.Expr do
   @impl true
   def concatenate(out, tensors, axis) do
     {tensors, context} = to_exprs(tensors)
+    tensors = promote_constants(out, tensors)
     expr(out, context, :concatenate, [tensors, axis])
   end
 
   @impl true
   def stack(out, tensors, axis) do
     {tensors, context} = to_exprs(tensors)
+    tensors = promote_constants(out, tensors)
     expr(out, context, :stack, [tensors, axis])
   end
 
@@ -1304,8 +1456,19 @@ defmodule Nx.Defn.Expr do
     {atom, make_ref()}
   end
 
-  defp expr(tensor, context, op, args) do
+  # Expression nodes are built by copying the shape, type and names of an
+  # existing tensor, which would also carry over its `donatable?` mark. The mark
+  # says a specific buffer may be reused, so it is only meaningful on a
+  # parameter, which stands for an argument the caller handed us. Everything
+  # else is computed and gets a buffer of its own.
+  defp expr(tensor, context, :parameter = op, args) do
     %{tensor | data: %Expr{id: id(), op: op, args: args, context: context}}
+  end
+
+  defp expr(tensor, context, op, args) do
+    args = promote_constants(tensor, args)
+
+    %{tensor | data: %Expr{id: id(), op: op, args: args, context: context}, donatable?: false}
   end
 
   defp to_expr(%T{data: %Expr{}} = t),
@@ -1328,8 +1491,11 @@ defmodule Nx.Defn.Expr do
             "value and inline it inside the defn expression. Got: #{inspect(t)}"
   end
 
-  defp to_expr(number) when is_number(number) or is_struct(number, Complex),
-    do: constant(%T{shape: {}, names: [], type: Nx.Type.infer(number)}, number)
+  defp to_expr(number) when is_number(number) or is_struct(number, Complex) do
+    type = Nx.Type.infer(number)
+    Nx.Type.check_integer!(type, number)
+    constant(%T{shape: {}, names: [], type: type}, number)
+  end
 
   defp to_expr(other) do
     raise ArgumentError,
@@ -1596,15 +1762,54 @@ defmodule Nx.Defn.Expr do
         |> Nx.to_number()
         |> then(&constant(out, &1))
 
-      c1 ->
-        expr(out, context, op, [maybe_upcast_float_constant(arg1, out.type), arg2])
-
-      c2 ->
-        expr(out, context, op, [arg1, maybe_upcast_float_constant(arg2, out.type)])
-
       true ->
         expr(out, context, op, [arg1, arg2])
     end
+  end
+
+  # Read any literal in `args` at the precision the surrounding expression
+  # implies. Nothing to do when the node carries no literal at all.
+  defp promote_constants(out, args) do
+    if constant?(args) do
+      upcast_float_constants(args, constant_read_type(out, args))
+    else
+      args
+    end
+  end
+
+  defp constant?(args) do
+    Enum.any?(args, fn
+      %T{data: %Expr{op: :constant}} -> true
+      list when is_list(list) -> constant?(list)
+      _ -> false
+    end)
+  end
+
+  # widen precision of float literals as needed
+  defp constant_read_type(%T{type: type}, args) do
+    if Nx.Type.float?(type) do
+      type
+    else
+      case operand_float_types(args) do
+        [] -> type
+        [first | rest] -> Enum.reduce(rest, first, &Nx.Type.merge/2)
+      end
+    end
+  end
+
+  defp operand_float_types(args) do
+    Enum.flat_map(args, fn
+      %T{data: %Expr{op: :constant}} -> []
+      %T{type: type} -> if Nx.Type.float?(type), do: [type], else: []
+      _ -> []
+    end)
+  end
+
+  defp upcast_float_constants(args, type) do
+    Enum.map(args, fn
+      %T{data: %Expr{op: :constant}} = t -> maybe_upcast_float_constant(t, type)
+      other -> other
+    end)
   end
 
   defp maybe_upcast_float_constant(
@@ -1624,6 +1829,8 @@ defmodule Nx.Defn.Expr do
       t
     end
   end
+
+  defp maybe_upcast_float_constant(t, _out_type), do: t
 
   defp unary_expr(out, context, op, arg) do
     if c = maybe_constant(arg) do
@@ -1745,18 +1952,28 @@ defmodule Nx.Defn.Expr do
     {var_name, store_line(state, :parameters, parameter, type_shape)}
   end
 
+  defp cached_recur_inspect(:io_call, args, type_shape, state) do
+    [data, callback_spec, _template, _ref] = args
+    {data, state} = recur_inspect(data, state)
+    var_name = var_name(state)
+
+    expr =
+      case callback_spec do
+        {:named, name, _} ->
+          IO.iodata_to_binary([var_name, " = io_call ", Atom.to_string(name), ": ", data])
+
+        {:fn, fun} ->
+          IO.iodata_to_binary([var_name, " = io_call ", data, ", ", inspect(fun)])
+      end
+
+    {var_name, store_line(state, :exprs, expr, type_shape)}
+  end
+
   defp cached_recur_inspect(op, args, type_shape, state) do
     {args, state} = traverse_args(op, args, state)
     var_name = var_name(state)
     expr = IO.iodata_to_binary(["#{var_name} = #{op} " | Enum.intersperse(args, ", ")])
     {var_name, store_line(state, :exprs, expr, type_shape)}
-  end
-
-  defp traverse_args(:token, [%Nx.Defn.Token{hooks: hooks}], state) do
-    Enum.map_reduce(hooks, state, fn %{name: name, expr: expr}, state ->
-      {expr, state} = recur_inspect(expr, state)
-      {[Macro.inspect_atom(:key, name), " ", expr], state}
-    end)
   end
 
   defp traverse_args(:cond, [clauses, other], state) do
@@ -1771,7 +1988,16 @@ defmodule Nx.Defn.Expr do
     do: traverse_args([initial], state)
 
   defp traverse_args(:block, [struct, in_args, _body, _callback], state) do
-    {in_args_io, state} = Enum.map_reduce(in_args, state, &recur_inspect/2)
+    {in_args_io, state} =
+      Enum.flat_map_reduce(in_args, state, fn
+        opts, state when is_list(opts) ->
+          {io, state} = recur_inspect(opts, state)
+          {[io], state}
+
+        arg, state ->
+          [arg] |> Composite.flatten_list() |> Enum.map_reduce(state, &recur_inspect/2)
+      end)
+
     {[inspect(struct) | in_args_io], state}
   end
 

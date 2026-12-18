@@ -221,6 +221,73 @@ defmodule Nx.Defn.ExprTest do
       assert %T{type: {:c, 128}, data: %Expr{op: :multiply, args: [^c_c128, ^t_f64]}} =
                Nx.multiply(t_f64, c_c64)
     end
+
+    test "reshaping a float constant keeps it a constant" do
+      c_f32 = Expr.constant(Nx.tensor(0.7, type: :f32), 0.7, [])
+      t_f64 = Nx.tensor([2, 2], type: :f64) |> Expr.tensor()
+      pred = Nx.tensor([1, 0], type: :u8) |> Expr.tensor()
+
+      assert %T{shape: {1}, data: %Expr{op: :constant, args: [0.7]}} = Nx.reshape(c_f32, {1})
+
+      # vectorized operands reach an op through a reshape, so a literal only
+      # stays a constant if the reshape keeps it one
+      assert %T{data: %Expr{op: :select, args: [_, on_true, _]}} =
+               Nx.select(Nx.vectorize(pred, :a), c_f32, Nx.vectorize(t_f64, :a))
+
+      assert %T{data: %Expr{op: :constant, args: [0.7]}} = on_true
+    end
+
+    test "upcast float constants taken as values rather than operands" do
+      t_f64 = Nx.tensor([2, 2], type: :f64) |> Expr.tensor()
+      pred = Nx.tensor([1, 0], type: :u8) |> Expr.tensor()
+      c_f32 = Expr.constant(Nx.tensor(0.7, type: :f32), 0.7, [])
+      c_f64 = Expr.constant(Nx.tensor(0.7, type: :f64), 0.7, [])
+      nine_f32 = Expr.constant(Nx.tensor(9.0, type: :f32), 9.0, [])
+      nine_f64 = Expr.constant(Nx.tensor(9.0, type: :f64), 9.0, [])
+
+      assert %T{type: {:f, 64}, data: %Expr{op: :select, args: [^pred, ^c_f64, ^t_f64]}} =
+               Nx.select(pred, c_f32, t_f64)
+
+      assert %T{type: {:f, 64}, data: %Expr{op: :clip, args: [^t_f64, ^c_f64, ^nine_f64]}} =
+               Nx.clip(t_f64, c_f32, nine_f32)
+
+      assert %T{type: {:f, 64}, data: %Expr{op: :pad, args: [^t_f64, ^c_f64, _]}} =
+               Nx.pad(t_f64, c_f32, [{0, 1, 0}])
+
+      c_c64 = Expr.constant(Nx.tensor(0.7, type: :c64), 0.7, [])
+      t_c64 = Nx.tensor([2, 2], type: :c64) |> Expr.tensor()
+
+      assert %T{type: {:c, 64}, data: %Expr{op: :select, args: [^pred, ^c_c64, ^t_c64]}} =
+               Nx.select(pred, c_f32, t_c64)
+    end
+
+    test "upcast float constants passed in a list of tensors" do
+      t_f64 = Nx.tensor(2, type: :f64) |> Expr.tensor()
+      c_f32 = Expr.constant(Nx.tensor(0.7, type: :f32), 0.7, [])
+      c_f64 = Expr.constant(Nx.tensor(0.7, type: :f64), 0.7, [])
+
+      assert %T{type: {:f, 64}, data: %Expr{op: :stack, args: [[_, ^c_f64], _]}} =
+               Nx.stack([t_f64, c_f32])
+    end
+
+    test "upcast float constants for ops that answer in u8" do
+      t_f64 = Nx.tensor([2, 2], type: :f64) |> Expr.tensor()
+      c_f32 = Expr.constant(Nx.tensor(0.7, type: :f32), 0.7, [])
+      c_f64 = Expr.constant(Nx.tensor(0.7, type: :f64), 0.7, [])
+
+      for op <- [:equal, :not_equal, :less, :less_equal, :greater, :greater_equal] do
+        assert %T{type: {:u, 8}, data: %Expr{op: ^op, args: [^t_f64, ^c_f64]}} =
+                 apply(Nx, op, [t_f64, c_f32])
+      end
+
+      # the operands decide the precision, so a narrow operand keeps it narrow
+      t_f16 = Nx.tensor([2, 2], type: :f16) |> Expr.tensor()
+      c_f16 = Expr.constant(Nx.tensor(0.7, type: :f16), 0.7, [])
+      c2_f32 = Expr.constant(Nx.tensor(0.7, type: :f32), 0.7, [])
+
+      assert %T{type: {:u, 8}, data: %Expr{op: :less_equal, args: [^t_f16, ^c_f16]}} =
+               Nx.less_equal(t_f16, c2_f32)
+    end
   end
 
   describe "inspect" do
@@ -418,14 +485,12 @@ defmodule Nx.Defn.ExprTest do
     end
 
     defn sub_add_mult(a, b) do
-      token = create_token()
-      {token, add} = hook_token(token, a + b, :add, &IO.inspect({:add, &1}))
-      {token, mult} = hook_token(token, a * b, :mult, &IO.inspect({:mult, &1}))
-      {add, mult} = attach_token(token, {add, mult})
+      add = io_call(a + b, :add, &IO.inspect({:add, &1}))
+      mult = io_call(a * b, :mult, &IO.inspect({:mult, &1}))
       add - mult
     end
 
-    test "with tokens" do
+    test "with io_calls" do
       result = sub_add_mult(Nx.template({}, {:f, 32}), Nx.template({}, {:f, 32}))
 
       assert inspect(result, safe: false) == """
@@ -433,19 +498,18 @@ defmodule Nx.Defn.ExprTest do
                f32
              \s\s
                Nx.Defn.Expr
-               parameter a:0               f32
-               parameter b:1               f32
-               c = multiply a, b           f32
-               d = add a, b                f32
-               e = token mult: c, add: d   tuple2
-               f = attach_token e, d       f32
-               g = attach_token e, c       f32
-               h = subtract f, g           f32
+               parameter a:0         f32
+               parameter b:1         f32
+               c = add a, b          f32
+               d = io_call add: c    f32
+               e = multiply a, b     f32
+               f = io_call mult: e   f32
+               g = subtract d, f     f32
              >\
              """
     end
 
-    defn add_sub_mult_no_tokens(a, b, c, d) do
+    defn add_sub_mult_no_io_call(a, b, c, d) do
       a
       |> Nx.add(b)
       |> Nx.subtract(c)
@@ -455,7 +519,7 @@ defmodule Nx.Defn.ExprTest do
     test "with limit option" do
       t = Nx.template({}, :f32)
 
-      result = add_sub_mult_no_tokens(t, t, t, t)
+      result = add_sub_mult_no_io_call(t, t, t, t)
 
       full_expr = """
       #Nx.Tensor<

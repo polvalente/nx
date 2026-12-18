@@ -130,31 +130,20 @@ defmodule EXLA.NxLinAlgDoctestTest do
     test "properties for linear equations" do
       key = Nx.Random.key(System.unique_integer())
 
-      # Calucate linear equations Ax = y by using least-squares solution
       for {m, n} <- [{2, 2}, {3, 2}, {4, 3}], reduce: key do
         key ->
-          # Generate x as temporary solution and A as base matrix
           {a_base, key} = Nx.Random.randint(key, 1, 10, shape: {m, n})
           {x_temp, key} = Nx.Random.randint(key, 1, 10, shape: {n})
 
-          # Generate y as base vector by x and A
-          # to prepare an equation that can be solved exactly
-          y_base = Nx.dot(a_base, x_temp)
-
-          # Generate y as random noise vector and A as random noise matrix
           noise_eps = 1.0e-2
           {a_noise, key} = Nx.Random.uniform(key, 0, noise_eps, shape: {m, n})
           {y_noise, key} = Nx.Random.uniform(key, 0, noise_eps, shape: {m})
 
-          # Add noise to prepare equations that cannot be solved without approximation,
-          # such as the least-squares method
+          # Use the same matrix for both steps so the residual at x_temp is just y_noise.
           a = Nx.add(a_base, a_noise)
-          y = Nx.add(y_base, y_noise)
+          y = Nx.add(Nx.dot(a, x_temp), y_noise)
 
-          # Calculate least-squares solution to a linear matrix equation Ax = y
           x = Nx.LinAlg.least_squares(a, y)
-
-          # Check linear matrix equation
 
           assert_all_close(Nx.dot(a, x), y, atol: noise_eps * 10)
 
@@ -484,6 +473,53 @@ defmodule EXLA.NxLinAlgDoctestTest do
         ),
         b
       )
+    end
+
+    test "works with f16" do
+      a =
+        Nx.tensor(
+          [
+            [
+              [2, 0, 0],
+              [1, 4, 0],
+              [-1, 2, 8]
+            ],
+            [
+              [4, 0, 0],
+              [-2, 2, 0],
+              [3, 1, -4]
+            ]
+          ],
+          type: :f16
+        )
+
+      b =
+        Nx.tensor(
+          [
+            [[1.0, 2.0], [-3.0, 0.5], [2.0, 1.0]],
+            [[0.5, -1.0], [2.0, 4.0], [-2.0, 3.0]]
+          ],
+          type: :f16
+        )
+
+      for left_side <- [true, false],
+          lower <- [true, false],
+          transform_a <- [:none, :transpose] do
+        opts = [left_side: left_side, lower: lower, transform_a: transform_a]
+        a = if lower, do: a, else: Nx.transpose(a, axes: [0, 2, 1])
+        b = if left_side, do: b, else: Nx.transpose(b, axes: [0, 2, 1])
+
+        x = Nx.LinAlg.triangular_solve(a, b, opts)
+
+        assert x.type == {:f, 16}
+
+        assert_all_close(
+          x,
+          Nx.LinAlg.triangular_solve(Nx.as_type(a, :f32), Nx.as_type(b, :f32), opts),
+          atol: 1.0e-2,
+          rtol: 1.0e-2
+        )
+      end
     end
   end
 end

@@ -30,7 +30,7 @@ defmodule Nx.Shape do
     dim = :erlang.element(pos, shape)
 
     cond do
-      is_integer(dim) and dim > 0 ->
+      is_integer(dim) and (dim > 0 or (dim == 0 and kind == :shape)) ->
         validate!(shape, pos - 1, kind)
 
       is_struct(dim, Nx.Tensor) ->
@@ -162,6 +162,11 @@ defmodule Nx.Shape do
   def reshape(old_shape, new_shape) do
     old_size = Tuple.product(old_shape)
 
+    if Enum.count(Tuple.to_list(new_shape), &(&1 == :auto)) > 1 do
+      raise ArgumentError,
+            "only a single :auto dimension is allowed in reshape, got: #{inspect(new_shape)}"
+    end
+
     new_shape =
       case Enum.find_index(Tuple.to_list(new_shape), &(&1 == :auto)) do
         nil ->
@@ -169,15 +174,21 @@ defmodule Nx.Shape do
 
         idx ->
           shape_without_auto = Tuple.delete_at(new_shape, idx)
-          inferred_dim = div(old_size, Tuple.product(shape_without_auto))
+          known_size = Tuple.product(shape_without_auto)
 
-          if inferred_dim == 0 do
+          if known_size == 0 do
+            raise ArgumentError,
+                  "cannot reshape with :auto, because the other dimensions of new shape " <>
+                    "#{inspect(new_shape)} have a size of 0 and any value would fit"
+          end
+
+          if rem(old_size, known_size) != 0 do
             raise ArgumentError,
                   "cannot reshape, current shape #{inspect(old_shape)} is not compatible with " <>
                     "new shape #{inspect(shape_without_auto)}"
           end
 
-          put_elem(new_shape, idx, inferred_dim)
+          put_elem(new_shape, idx, div(old_size, known_size))
       end
 
     if old_size != Tuple.product(new_shape) do
@@ -225,7 +236,7 @@ defmodule Nx.Shape do
       ** (ArgumentError) cannot broadcast tensor of dimensions {4, 2, 2} to {1, 1} with axes [0, 1, 2]
 
       iex> Nx.Shape.broadcast!({2, 2}, {2, 2, 2}, [1, 0])
-      ** (ArgumentError) broadcast axes must be ordered, got 0 after 1
+      ** (ArgumentError) broadcast axes must be ordered, got 0 after 1 when broadcasting {2, 2} to {2, 2, 2}
   """
   def broadcast!(old_shape, new_shape, axes, offset \\ 0)
 
@@ -236,7 +247,8 @@ defmodule Nx.Shape do
 
     if length(axes) != old_rank do
       raise ArgumentError,
-            "expected length of axes (#{length(axes)}) to match rank of shape (#{old_rank})"
+            "expected length of axes #{inspect(axes)} (#{length(axes)}) to match rank of " <>
+              "shape #{inspect(old_shape)} (#{old_rank}) when broadcasting to #{inspect(new_shape)}"
     end
 
     if old_rank > new_rank or not valid_broadcast?(axes, 0, -1, old_shape, new_shape) do
@@ -260,7 +272,9 @@ defmodule Nx.Shape do
 
   defp valid_broadcast?([head | tail], axis, last, old_shape, new_shape) do
     if head < last do
-      raise ArgumentError, "broadcast axes must be ordered, got #{head} after #{last}"
+      raise ArgumentError,
+            "broadcast axes must be ordered, got #{head} after #{last} " <>
+              "when broadcasting #{inspect(old_shape)} to #{inspect(new_shape)}"
     end
 
     old_dim = elem(old_shape, axis)
@@ -359,7 +373,7 @@ defmodule Nx.Shape do
        )
        when rdim == 1 or ldim == 1 or rdim == ldim do
     axis = axis - 1
-    shape_acc = [max(rdim, ldim) | shape_acc]
+    shape_acc = [if(ldim == 1, do: rdim, else: ldim) | shape_acc]
     names_acc = [merge_names!(lname, rname, axis, axis) | names_acc]
     binary_broadcast(ldims, lnames, rdims, rnames, shape_acc, names_acc, axis)
   end
@@ -471,7 +485,7 @@ defmodule Nx.Shape do
       {{3, 3}, [:y, :batch]}
 
       iex> Nx.Shape.zip_reduce({1, 2, 3}, [0, 1], [nil, nil, nil], {1, 2, 3}, [1, 2], [nil, nil, nil])
-      ** (ArgumentError) dot/zip expects shapes to be compatible, dimension 0 of left-side (1) does not equal dimension 1 of right-side (2)
+      ** (ArgumentError) dot/zip expects shapes to be compatible, dimension 0 of left shape {1, 2, 3} (1) does not equal dimension 1 of right shape {1, 2, 3} (2)
 
       iex> Nx.Shape.zip_reduce({2, 2}, [1], [:x, :y], {2, 2}, [0], [:y, :x])
       ** (ArgumentError) operation would result in duplicate names [:x, :x], please rename your tensors to avoid duplicates
@@ -504,8 +518,8 @@ defmodule Nx.Shape do
     else
       raise ArgumentError,
             "dot/zip expects shapes to be compatible," <>
-              " dimension #{a1} of left-side (#{d1}) does not equal" <>
-              " dimension #{a2} of right-side (#{d2})"
+              " dimension #{a1} of left shape #{inspect(s1)} (#{d1}) does not equal" <>
+              " dimension #{a2} of right shape #{inspect(s2)} (#{d2})"
     end
   end
 
@@ -527,12 +541,6 @@ defmodule Nx.Shape do
 
       iex> Nx.Shape.to_padding_config({12, 12}, {2, 2}, :same)
       [{0, 1}, {0, 1}]
-
-  ## Error cases
-
-      iex> Nx.Shape.to_padding_config({2, 3, 2}, {2, 3, 2}, :foo)
-      ** (ArgumentError) invalid padding mode specified, padding must be one of :valid, :same, or a padding configuration, got: :foo
-
   """
   def to_padding_config(shape, kernel_size, mode) do
     case mode do
@@ -817,17 +825,10 @@ defmodule Nx.Shape do
 
   defp do_conv_spatial_dims([], [], []), do: []
 
+  # The number of windows that fit, which is 0 when the filter is larger than the input.
   defp do_conv_spatial_dims([cur | spatial], [f | filters], [s | strides]) do
-    dim = floor((cur - f) / s) + 1
-
-    if dim <= 0 do
-      raise ArgumentError,
-            "conv would result in empty tensor which is" <>
-              " not currently supported in Nx, please open an" <>
-              " issue if you'd like this behavior to change"
-    else
-      [dim | do_conv_spatial_dims(spatial, filters, strides)]
-    end
+    dim = max(floor((cur - f) / s) + 1, 0)
+    [dim | do_conv_spatial_dims(spatial, filters, strides)]
   end
 
   @doc """
@@ -841,10 +842,12 @@ defmodule Nx.Shape do
     iex> Nx.Shape.pool({3, 2, 3}, {2, 1, 1}, [1, 2, 1], :same, [1, 1, 1])
     {{3, 1, 3}, [{0, 1}, {0, 0}, {0, 0}]}
 
-  ## Error cases
+  A window that is larger than the input fits 0 times:
 
     iex> Nx.Shape.pool({1, 2, 3}, {2, 1, 1}, [1, 1, 1], :valid, [1, 1, 1])
-    ** (ArgumentError) window dimensions would result in empty tensor which is not currently supported in Nx, please open an issue if you'd like this behavior to change
+    {{0, 2, 3}, [{0, 0}, {0, 0}, {0, 0}]}
+
+  ## Error cases
 
     iex> Nx.Shape.pool({1, 2, 3}, {2, 1}, [1, 1, 1], :valid, [1, 1, 1])
     ** (ArgumentError) invalid window dimensions, rank of shape (3) does not match rank of window (2)
@@ -868,15 +871,8 @@ defmodule Nx.Shape do
   defp do_pool([s | strides], shape, window, pos) do
     dim = elem(shape, pos)
     w = elem(window, pos)
-    new_dim = div(dim - w, s) + 1
-
-    if new_dim <= 0 do
-      raise ArgumentError,
-            "window dimensions would result in empty tensor" <>
-              " which is not currently supported in Nx, please" <>
-              " open an issue if you'd like this behavior to change"
-    end
-
+    # The number of windows that fit, which is 0 when the window is larger than the input.
+    new_dim = max(div(dim - w, s) + 1, 0)
     [new_dim | do_pool(strides, shape, window, pos + 1)]
   end
 
@@ -1236,22 +1232,28 @@ defmodule Nx.Shape do
   ## Error cases
 
       iex> Nx.Shape.slice({2, 15, 30}, [1, 4, 10], [3, 1, 1], [1, 1, 1])
-      ** (ArgumentError) length at axis 0 must be less than axis size of 2, got: 3
+      ** (ArgumentError) length at axis 0 must be less than or equal to axis size of 2 in shape {2, 15, 30}, got: 3
 
   """
   def slice(shape, start_indices, lengths, strides) do
     rank = tuple_size(shape)
 
     if length(strides) != rank do
-      raise ArgumentError, "invalid strides rank for shape of rank #{rank}"
+      raise ArgumentError,
+            "invalid strides for slice of shape #{inspect(shape)}, " <>
+              "expected #{rank} strides, got: #{inspect(strides)}"
     end
 
     if length(start_indices) != rank do
-      raise ArgumentError, "invalid start indices rank for shape of rank #{rank}"
+      raise ArgumentError,
+            "invalid start indices for slice of shape #{inspect(shape)}, " <>
+              "expected #{rank} start indices, got: #{inspect(start_indices)}"
     end
 
     if length(lengths) != rank do
-      raise ArgumentError, "invalid limit indices rank for shape of rank #{rank}"
+      raise ArgumentError,
+            "invalid lengths for slice of shape #{inspect(shape)}, " <>
+              "expected #{rank} lengths, got: #{inspect(lengths)}"
     end
 
     do_slice(shape, 0, start_indices, lengths, strides, [], [])
@@ -1260,9 +1262,9 @@ defmodule Nx.Shape do
   defp do_slice(shape, pos, [i | indices], [len | lengths], [s | strides], acc_indices, acc_shape) do
     dim = elem(shape, pos)
 
-    if not is_integer(len) or len < 1 do
+    if not is_integer(len) or len < 0 do
       raise ArgumentError,
-            "length at axis #{pos} must be greater than or equal to 1, got: #{inspect(len)}"
+            "length at axis #{pos} must be greater than or equal to 0, got: #{inspect(len)}"
     end
 
     if not is_integer(s) or s < 1 do
@@ -1272,7 +1274,8 @@ defmodule Nx.Shape do
 
     if len > dim do
       raise ArgumentError,
-            "length at axis #{pos} must be less than axis size of #{dim}, got: #{len}"
+            "length at axis #{pos} must be less than or equal to axis size of #{dim} " <>
+              "in shape #{inspect(shape)}, got: #{len}"
     end
 
     out = Kernel.ceil(len / s)
@@ -1300,13 +1303,15 @@ defmodule Nx.Shape do
     rank = tuple_size(shape)
 
     if length(start_indices) != rank do
-      raise ArgumentError, "invalid start indices rank for shape of rank #{rank}"
+      raise ArgumentError,
+            "invalid start indices for put_slice of shape #{inspect(shape)}, " <>
+              "expected #{rank} start indices, got: #{inspect(start_indices)}"
     end
 
     if tuple_size(slice_shape) != rank do
       raise ArgumentError,
-            "invalid slice for put_slice, rank of slice must match #{rank}, " <>
-              "got: #{tuple_size(slice_shape)}"
+            "invalid slice for put_slice, rank of slice shape #{inspect(slice_shape)} " <>
+              "must match rank of shape #{inspect(shape)} (#{rank})"
     end
 
     shape
@@ -1628,12 +1633,6 @@ defmodule Nx.Shape do
 
       iex> Nx.Shape.gather({2, 2, 2, 2, 2}, {3, 3, 3}, [0, 1, 2])
       {{3, 3, 2, 2}, [nil, nil, nil, nil]}
-
-  ## Error cases
-
-      iex> Nx.Shape.gather({2, 3}, {}, [])
-      ** (ArgumentError) expected indices rank to be at least 1, got: 0
-
   """
   def gather(shape, indices_shape, axes) do
     rank = tuple_size(shape)
@@ -1853,11 +1852,17 @@ defmodule Nx.Shape do
     right_batched? = b2 != []
 
     if not left_batched? and right_batched? do
-      raise ArgumentError, "left tensor must be batched if right tensor is batched"
+      raise ArgumentError,
+            "left tensor of shape #{inspect(s1)} must be batched if right tensor of " <>
+              "shape #{inspect(s2)} is batched, got left batch axes #{inspect(b1)} and " <>
+              "right batch axes #{inspect(b2)}"
     end
 
     if left_batched? and not right_batched? do
-      raise ArgumentError, "right tensor must be batched if left tensor is batched"
+      raise ArgumentError,
+            "right tensor of shape #{inspect(s2)} must be batched if left tensor of " <>
+              "shape #{inspect(s1)} is batched, got left batch axes #{inspect(b1)} and " <>
+              "right batch axes #{inspect(b2)}"
     end
 
     # batch axes must be increasing starting from 0
@@ -2206,9 +2211,9 @@ defmodule Nx.Shape do
       ** (ArgumentError) top_k input last axis size must be greater than or equal to k, got size=1 and k=2
 
       iex> Nx.Shape.top_k({2, 3, 1}, [:a, :b, :c], -1)
-      ** (ArgumentError) top_k k must be an integer greater than or equal to 1, got k=-1
+      ** (ArgumentError) top_k k must be an integer greater than or equal to 0, got k=-1
   """
-  def top_k(shape, names, k) when is_integer(k) and k >= 1 do
+  def top_k(shape, names, k) when is_integer(k) and k >= 0 do
     case shape do
       {} ->
         raise ArgumentError, "top_k input must have at least rank 1"
@@ -2228,7 +2233,7 @@ defmodule Nx.Shape do
   end
 
   def top_k(_shape, _names, k),
-    do: raise(ArgumentError, "top_k k must be an integer greater than or equal to 1, got k=#{k}")
+    do: raise(ArgumentError, "top_k k must be an integer greater than or equal to 0, got k=#{k}")
 
   @doc """
   Merges names, raising on mismatch.

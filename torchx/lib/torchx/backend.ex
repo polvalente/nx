@@ -27,6 +27,11 @@ defmodule Torchx.Backend do
        and nan becomes zero. `Torchx` behaviour is type dependent with no clear
        rule across types.
 
+  Backend-specific behaviour, options, and limitations are documented in the
+  [Backend documentation](backend_documentation.html) guides — see the
+  [backend documentation convention](https://hexdocs.pm/nx/backend_documentation-convention.html)
+  in the Nx package.
+
   ## Options
 
     * `:device` - Defaults to `Torchx.default_device/0`. An atom representing the
@@ -180,7 +185,7 @@ defmodule Torchx.Backend do
 
     m
     |> Torchx.eye(n, to_torch_type(type, device), device)
-    |> Torchx.broadcast_to(shape)
+    |> Torchx.broadcast_to(shape, false)
     |> to_nx(out)
   end
 
@@ -225,7 +230,7 @@ defmodule Torchx.Backend do
     aten = Torchx.reshape(aten, reshape)
 
     # Now broadcast the tensor using the original shape
-    Torchx.broadcast_to(aten, shape) |> to_nx(out)
+    Torchx.broadcast_to(aten, shape, false) |> to_nx(out)
   end
 
   ## Transfer
@@ -326,6 +331,95 @@ defmodule Torchx.Backend do
     |> to_nx(out)
   end
 
+  @impl true
+  def to_pointer(%T{data: %TB{ref: {device, _} = ref}}, opts \\ []) do
+    opts = Keyword.validate!(opts, mode: :local, permissions: 0o400)
+    permissions = opts[:permissions]
+
+    unless is_integer(permissions) and permissions >= 0 and permissions <= 0o7777 do
+      raise ArgumentError,
+            ":permissions must be an integer in the range 0..0o7777 " <>
+              "(typically an octal literal like 0o400), got: #{inspect(permissions)}"
+    end
+
+    mode =
+      case {opts[:mode], device_kind(device)} do
+        {:local, :cpu} ->
+          :local
+
+        {:local, :cuda} ->
+          :local
+
+        {:local, :mps} ->
+          :local
+
+        {:ipc, :cpu} ->
+          :host_ipc
+
+        {:ipc, :cuda} ->
+          :cuda_ipc
+
+        {mode, name} when mode in [:local, :ipc] ->
+          raise ArgumentError, "Nx.to_pointer/2 is not supported for the #{name} device yet."
+
+        {mode, _} ->
+          raise ArgumentError, "expected one of :local, :ipc, got: #{inspect(mode)}"
+      end
+
+    case Torchx.to_pointer(ref, mode, permissions) do
+      {:local, address, data_size} ->
+        %Nx.Pointer{kind: :local, address: address, data_size: data_size}
+
+      {:host_ipc, handle, data_size} ->
+        %Nx.Pointer{kind: :ipc, handle: handle, data_size: data_size}
+
+      {:cuda_ipc, handle, data_size} ->
+        %Nx.Pointer{
+          kind: :ipc,
+          handle: handle,
+          address: cuda_device_index(device),
+          data_size: data_size
+        }
+    end
+  end
+
+  @impl true
+  def from_pointer(%Nx.Pointer{} = pointer, type, dims, backend_opts, opts) do
+    backend_opts = Keyword.validate!(backend_opts, [:device])
+    opts = Keyword.validate!(opts, [:names])
+
+    template = Nx.template(dims, type, names: opts[:names])
+    device = device_option(backend_opts)
+    torch_type = to_torch_type(type, device)
+    expected_size = torch_byte_size(torch_type, dims)
+
+    {mode, handle} =
+      case {pointer, device_kind(device)} do
+        {%Nx.Pointer{data_size: size}, _} when size != expected_size ->
+          raise ArgumentError,
+                "invalid pointer data_size for shape, expected: #{expected_size}, got: #{size}"
+
+        {%Nx.Pointer{kind: :local, address: address}, kind}
+        when kind in [:cpu, :cuda, :mps] and is_integer(address) and address > 0 ->
+          {:local, address}
+
+        {%Nx.Pointer{kind: :local}, kind} when kind in [:cpu, :cuda, :mps] ->
+          raise ArgumentError, "local Nx.Pointer requires a positive :address"
+
+        {%Nx.Pointer{kind: :ipc, handle: handle}, :cpu} when is_binary(handle) ->
+          {:host_ipc, handle}
+
+        {%Nx.Pointer{kind: :ipc, handle: handle}, :cuda} when is_binary(handle) ->
+          {:cuda_ipc, handle}
+
+        {%Nx.Pointer{kind: kind}, name} when kind in [:local, :ipc] ->
+          raise ArgumentError, "Nx.from_pointer/5 is not supported for the #{name} device yet."
+      end
+
+    Torchx.from_pointer(mode, handle, dims, torch_type, device)
+    |> to_nx(template)
+  end
+
   defp maybe_pad_binary(bin, {:u, size}) when size in [16, 32] do
     double_size = size * 2
     for <<x::native-size(^size) <- bin>>, into: <<>>, do: <<x::native-size(double_size)>>
@@ -345,7 +439,7 @@ defmodule Torchx.Backend do
 
   @impl true
   def reshape(%T{shape: shape} = out, %T{} = t),
-    do: Torchx.reshape(from_nx(t), shape) |> to_nx(out)
+    do: Torchx.reshape(from_nx(t), shape, t.donatable?) |> to_nx(out)
 
   @impl true
   def as_type(%T{type: type} = out, %T{} = t) do
@@ -354,7 +448,7 @@ defmodule Torchx.Backend do
     target_torch_type = to_torch_type(type, device)
 
     t_tx
-    |> Torchx.to_type(target_torch_type)
+    |> Torchx.to_type(target_torch_type, t.donatable?)
     |> bitmask(type)
     |> to_nx(out)
   end
@@ -362,10 +456,11 @@ defmodule Torchx.Backend do
   @impl true
   def squeeze(out, %T{} = t, axes) do
     # sort the axes desc so we don't have to decrease the axis numbers after each squeeze
-    result =
-      for axis <- Enum.sort(axes, :desc), reduce: from_nx(t) do
-        t_tx ->
-          Torchx.squeeze(t_tx, axis)
+    # Only the first squeeze reads the input. The rest read the previous result.
+    {result, _donate} =
+      for axis <- Enum.sort(axes, :desc), reduce: {from_nx(t), t.donatable?} do
+        {t_tx, donate} ->
+          {Torchx.squeeze(t_tx, axis, donate), true}
       end
 
     to_nx(result, out)
@@ -376,7 +471,7 @@ defmodule Torchx.Backend do
     t
     |> maybe_reshape(shape, axes)
     |> from_nx()
-    |> Torchx.broadcast_to(shape)
+    |> Torchx.broadcast_to(shape, nil, t.donatable?)
     |> to_nx(out)
   end
 
@@ -403,7 +498,7 @@ defmodule Torchx.Backend do
 
   @impl true
   def transpose(out, %T{} = t, axes) do
-    Torchx.permute(from_nx(t), axes) |> to_nx(out)
+    Torchx.permute(from_nx(t), axes, t.donatable?) |> to_nx(out)
   end
 
   @impl true
@@ -416,11 +511,11 @@ defmodule Torchx.Backend do
       ) do
     t
     |> from_nx()
-    |> torchx_slice(input_shape, start_indices, lengths, strides)
+    |> torchx_slice(input_shape, start_indices, lengths, strides, t.donatable?)
     |> to_nx(out)
   end
 
-  defp torchx_slice(t, input_shape, start_indices, lengths, strides) do
+  defp torchx_slice(t, input_shape, start_indices, lengths, strides, donate \\ false) do
     starts =
       start_indices
       |> Enum.zip(lengths)
@@ -428,7 +523,7 @@ defmodule Torchx.Backend do
         min(to_number(start), elem(input_shape, axis) - len)
       end)
 
-    Torchx.slice(t, starts, lengths, strides)
+    Torchx.slice(t, starts, lengths, strides, donate)
   end
 
   @impl true
@@ -446,13 +541,19 @@ defmodule Torchx.Backend do
       end)
 
     input_tx_typed =
-      input_tx |> Torchx.to_type(to_torch_type(out.type, device_from_ref(input_tx)))
+      input_tx
+      |> Torchx.to_type(to_torch_type(out.type, device_from_ref(input_tx)), input.donatable?)
 
     slice_tx =
-      slice |> from_nx() |> Torchx.to_type(to_torch_type(out.type, device_from_ref(input_tx)))
+      slice
+      |> from_nx()
+      |> Torchx.to_type(to_torch_type(out.type, device_from_ref(input_tx)), slice.donatable?)
+
+    # A cast to another type is a new tensor that nothing else reads.
+    donate? = input.donatable? or input.type != out.type
 
     input_tx_typed
-    |> Torchx.put(start_indices, slice_tx)
+    |> Torchx.put(start_indices, slice_tx, donate?)
     |> to_nx(out)
   end
 
@@ -539,7 +640,7 @@ defmodule Torchx.Backend do
 
         {
           &Nx.transpose(&1, axes: permutation),
-          &Torchx.permute(&1, inverse_permutation)
+          &Torchx.permute(&1, inverse_permutation, true)
         }
       else
         {& &1, & &1}
@@ -553,14 +654,26 @@ defmodule Torchx.Backend do
       updates
       |> from_nx()
       |> then(fn result_tx ->
-        Torchx.to_type(result_tx, to_torch_type(out.type, device_from_ref(result_tx)))
+        Torchx.to_type(
+          result_tx,
+          to_torch_type(out.type, device_from_ref(result_tx)),
+          updates.donatable?
+        )
       end)
+
+    # The tensor is permuted as a view of the input, so a donated input stays
+    # donated. A cast to another type is a new tensor that nothing else reads.
+    donate? = tensor.donatable? or tensor.type != out.type
 
     tensor_tx
     |> then(fn result_tx ->
-      Torchx.to_type(result_tx, to_torch_type(out.type, device_from_ref(result_tx)))
+      Torchx.to_type(
+        result_tx,
+        to_torch_type(out.type, device_from_ref(result_tx)),
+        tensor.donatable?
+      )
     end)
-    |> Torchx.index_put(indices_tx, updates_tx, accumulate?)
+    |> Torchx.index_put(indices_tx, updates_tx, accumulate?, donate?)
     |> then(inverse_permutation_fn)
     |> to_nx(out)
   end
@@ -760,22 +873,30 @@ defmodule Torchx.Backend do
 
   defp argminmax(fun, %T{} = out, %T{} = t, opts) do
     tie_break = opts[:tie_break] || :low
-    axis = opts[:axis] || -1
+    axis = opts[:axis]
     keep_axis = opts[:keep_axis] || false
 
     t_tx = from_nx(t)
 
     if tie_break == :low do
-      apply(Torchx, fun, [t_tx, axis, keep_axis])
+      apply(Torchx, fun, [t_tx, axis || -1, keep_axis])
       |> then(fn result_tx ->
         Torchx.to_type(result_tx, to_torch_type(out.type, device_from_ref(result_tx)))
       end)
       |> to_nx(out)
     else
-      %{data: %{ref: {device, _}}, shape: shape} = t
+      {t_tx, axis, axis_size, keep_axis} =
+        if is_nil(axis) do
+          size = Nx.size(t)
+          {Torchx.reshape(t_tx, {size}), 0, size, false}
+        else
+          {t_tx, axis, elem(t.shape, axis), keep_axis}
+        end
+
+      device = device_from_ref(t_tx)
 
       scalar =
-        Torchx.scalar_tensor(elem(shape, axis) - 1, to_torch_type(out.type, device), device)
+        Torchx.scalar_tensor(axis_size - 1, to_torch_type(out.type, device), device)
 
       flipped = Torchx.flip(t_tx, [axis])
 
@@ -833,6 +954,17 @@ defmodule Torchx.Backend do
     raise ArithmeticError, "Torchx does not support complex values for atan2"
   end
 
+  # The first operand holds the result of a binary op that reuses a buffer, so
+  # commutative ops swap their operands when only the second one is donatable.
+  @commutative_ops [:add, :multiply, :min, :max]
+
+  defp donated_operand(op, left_tx, right_tx, %T{donatable?: false}, %T{donatable?: true})
+       when op in @commutative_ops,
+       do: {right_tx, left_tx, true}
+
+  defp donated_operand(_op, left_tx, right_tx, left, _right),
+    do: {left_tx, right_tx, left.donatable?}
+
   ops = [:add, :subtract, :multiply, :pow, :left_shift]
 
   for op <- ops do
@@ -840,25 +972,39 @@ defmodule Torchx.Backend do
     def unquote(op)(out, l, r) do
       {left, right} = maybe_upcast(l, r)
       {left_tx, right_tx} = maybe_broadcast_bin_args(out.shape, left, right)
-      result = Torchx.unquote(op)(left_tx, right_tx)
+      {left_tx, right_tx, donate} = donated_operand(unquote(op), left_tx, right_tx, left, right)
+      result = Torchx.unquote(op)(left_tx, right_tx, donate)
 
       result
       |> bitmask(out.type)
       |> then(fn result_tx ->
-        Torchx.to_type(result_tx, to_torch_type(out.type, device_from_ref(result_tx)))
+        Torchx.to_type(result_tx, to_torch_type(out.type, device_from_ref(result_tx)), true)
       end)
       |> to_nx(out)
     end
   end
 
   defp bitmask({device, _} = tensor, {:u, 16}),
-    do: Torchx.bitwise_and(tensor, Torchx.scalar_tensor(0xFFFF, :int, device))
+    do: Torchx.bitwise_and(tensor, Torchx.scalar_tensor(0xFFFF, :int, device), true)
 
   defp bitmask({device, _} = tensor, {:u, 32}),
-    do: Torchx.bitwise_and(tensor, Torchx.scalar_tensor(0xFFFF_FFFF, :long, device))
+    do: Torchx.bitwise_and(tensor, Torchx.scalar_tensor(0xFFFF_FFFF, :long, device), true)
 
   defp bitmask(tensor, {_, _}),
     do: tensor
+
+  # Only ops whose result has the type of their input can reuse its buffer.
+  for op <- [:min, :max, :divide, :quotient, :atan2, :right_shift] do
+    defp torchx_binary(unquote(op), left_tx, right_tx, donate),
+      do: Torchx.unquote(op)(left_tx, right_tx, donate)
+  end
+
+  for op <-
+        [:logical_and, :logical_or, :logical_xor] ++
+          [:equal, :not_equal, :greater, :less, :greater_equal, :less_equal] do
+    defp torchx_binary(unquote(op), left_tx, right_tx, _donate),
+      do: Torchx.unquote(op)(left_tx, right_tx)
+  end
 
   ops =
     [:min, :max, :divide, :quotient, :atan2] ++
@@ -871,11 +1017,12 @@ defmodule Torchx.Backend do
       {left, right} = maybe_upcast(l, r)
       {left_tx, right_tx} = maybe_broadcast_bin_args(out.shape, left, right)
 
-      result_tx = Torchx.unquote(op)(left_tx, right_tx)
+      {left_tx, right_tx, donate} = donated_operand(unquote(op), left_tx, right_tx, left, right)
+      result_tx = torchx_binary(unquote(op), left_tx, right_tx, donate)
       device = device_from_ref(result_tx)
 
       result_tx
-      |> Torchx.to_type(to_torch_type(out.type, device))
+      |> Torchx.to_type(to_torch_type(out.type, device), true)
       |> to_nx(out)
     end
   end
@@ -953,24 +1100,15 @@ defmodule Torchx.Backend do
     {Nx.as_type(left, type), Nx.as_type(right, type)}
   end
 
+  # false keeps a view of the input. The op allocates its own result.
   defp maybe_broadcast_bin_args(out_shape, l, r) do
-    l_tx =
-      case l.shape do
-        ^out_shape ->
-          from_nx(l)
-
-        _ ->
-          l |> from_nx() |> Torchx.broadcast_to(out_shape)
-      end
-
-    r_tx =
-      case r.shape do
-        ^out_shape -> from_nx(r)
-        _ -> r |> from_nx() |> Torchx.broadcast_to(out_shape)
-      end
-
-    {l_tx, r_tx}
+    {broadcast_bin_arg(out_shape, l), broadcast_bin_arg(out_shape, r)}
   end
+
+  defp broadcast_bin_arg(out_shape, %T{shape: out_shape} = t), do: from_nx(t)
+
+  defp broadcast_bin_arg(out_shape, %T{} = t),
+    do: t |> from_nx() |> Torchx.broadcast_to(out_shape, false, t.donatable?)
 
   for op <- [:bitwise_and, :bitwise_or, :bitwise_xor] do
     @impl true
@@ -981,9 +1119,9 @@ defmodule Torchx.Backend do
       %T{type: {_, size_right}} = right
 
       if size_left >= size_right do
-        Torchx.unquote(op)(from_nx(left), from_nx(right))
+        Torchx.unquote(op)(from_nx(left), from_nx(right), left.donatable?)
       else
-        Torchx.unquote(op)(from_nx(right), from_nx(left))
+        Torchx.unquote(op)(from_nx(right), from_nx(left), right.donatable?)
       end
       |> to_nx(out)
     end
@@ -1017,8 +1155,14 @@ defmodule Torchx.Backend do
 
   for op <- unary_ops do
     @impl true
-    def unquote(op)(out, tensor) do
-      Torchx.unquote(op)(from_nx(tensor)) |> to_nx(out)
+    if op in [:cbrt, :is_nan, :is_infinity] do
+      def unquote(op)(out, tensor) do
+        Torchx.unquote(op)(from_nx(tensor)) |> to_nx(out)
+      end
+    else
+      def unquote(op)(out, tensor) do
+        Torchx.unquote(op)(from_nx(tensor), tensor.donatable?) |> to_nx(out)
+      end
     end
   end
 
@@ -1031,9 +1175,13 @@ defmodule Torchx.Backend do
     tensor
     |> from_nx()
     |> then(fn result_tx ->
-      Torchx.to_type(result_tx, to_torch_type(out.type, device_from_ref(result_tx)))
+      Torchx.to_type(
+        result_tx,
+        to_torch_type(out.type, device_from_ref(result_tx)),
+        tensor.donatable?
+      )
     end)
-    |> Torchx.conjugate()
+    |> Torchx.conjugate(true)
     |> to_nx(out)
   end
 
@@ -1050,12 +1198,13 @@ defmodule Torchx.Backend do
   defp get_complex_component(out, tensor, component) do
     tensor
     |> from_nx()
-    |> get_complex_component_tx(tensor.shape, component)
+    |> get_complex_component_tx(tensor.shape, component, tensor.donatable?)
     |> to_nx(out)
   end
 
-  defp get_complex_component_tx(tensor_tx, shape, component) when component in [:real, :imag] do
-    as_real = Torchx.view_as_real(tensor_tx)
+  defp get_complex_component_tx(tensor_tx, shape, component, donate \\ false)
+       when component in [:real, :imag] do
+    as_real = Torchx.view_as_real(tensor_tx, donate)
 
     as_real_shape = Torchx.shape(as_real)
 
@@ -1072,8 +1221,8 @@ defmodule Torchx.Backend do
     strides = List.duplicate(1, tuple_size(as_real_shape))
 
     as_real
-    |> torchx_slice(as_real_shape, starts, lengths, strides)
-    |> Torchx.reshape(shape)
+    |> torchx_slice(as_real_shape, starts, lengths, strides, true)
+    |> Torchx.reshape(shape, true)
   end
 
   @impl true
@@ -1271,11 +1420,12 @@ defmodule Torchx.Backend do
 
   @impl true
   def pad(out, tensor, constant, input_config) do
+    tensor_tx = tensor |> from_nx() |> to_typed_ref(tensor.type, out.type)
+    constant_tx = constant |> from_nx() |> to_typed_ref(constant.type, out.type)
+
     # Handle empty padding config (no-op)
     if input_config == [] do
-      tensor
-      |> from_nx()
-      |> to_nx(out)
+      to_nx(tensor_tx, out)
     else
       config =
         input_config
@@ -1289,11 +1439,10 @@ defmodule Torchx.Backend do
         |> Enum.reverse()
         |> List.flatten()
 
-      tensor
-      |> from_nx()
+      tensor_tx
       |> pad_internal(input_config)
       |> slice_negative_padding(input_config)
-      |> Torchx.pad(from_nx(constant), config)
+      |> Torchx.pad(constant_tx, config)
       |> to_nx(out)
     end
   end
@@ -1413,20 +1562,13 @@ defmodule Torchx.Backend do
     {device, _} = from_nx(a)
     out_type = to_torch_type(out.type, device)
 
-    a_tx =
-      a
-      |> from_nx()
-      |> Torchx.to_type(out_type)
-
-    # Check for singular matrix before reshaping for batching
-    check_singular_matrix(a_tx)
-
-    a_tx_batched = Torchx.reshape(a_tx, batched_a_shape)
-
+    a_tx = a |> from_nx() |> Torchx.to_type(out_type) |> Torchx.reshape(batched_a_shape)
     b_tx = b |> from_nx() |> Torchx.reshape(batched_b_shape) |> Torchx.to_type(out_type)
 
-    a_tx_batched
-    |> Torchx.triangular_solve(b_tx, transform == :transpose, upper)
+    eps = singular_epsilon(out_type)
+
+    a_tx
+    |> Torchx.triangular_solve(b_tx, transform == :transpose, upper, eps)
     |> Torchx.reshape(out.shape)
     |> to_nx(out)
   end
@@ -1454,6 +1596,13 @@ defmodule Torchx.Backend do
     |> to_nx(out)
   end
 
+  # Use appropriate epsilon for the precision level
+  # f32 has ~7 decimal digits of precision, f64 has ~15
+  # Use a more lenient epsilon to account for rounding in conversions
+  # default to f32 precision for other types
+  defp singular_epsilon(type) when type in [:double, :complex_double], do: 1.0e-14
+  defp singular_epsilon(_torch_type), do: 1.0e-6
+
   defp check_singular_matrix(tensor) do
     {device, _} = tensor
 
@@ -1464,20 +1613,7 @@ defmodule Torchx.Backend do
       |> Nx.Type.to_real()
       |> to_torch_type(device)
 
-    # Use appropriate epsilon for the precision level
-    # f32 has ~7 decimal digits of precision, f64 has ~15
-    # Use a more lenient epsilon to account for rounding in conversions
-    epsilon_value =
-      case torch_type do
-        # f32
-        :float -> 1.0e-4
-        # f64
-        :double -> 1.0e-10
-        # default to f32 precision for other types
-        _ -> 1.0e-4
-      end
-
-    eps = Torchx.scalar_tensor(epsilon_value, torch_type, device)
+    eps = Torchx.scalar_tensor(singular_epsilon(torch_type), torch_type, device)
 
     # We need to manually validate if the A tensor is singular
     # (i.e. the tensor has its determinant equal to 0)
@@ -1885,12 +2021,13 @@ defmodule Torchx.Backend do
 
   @impl true
   # u64 is emulated with s64
-  def bitcast(%{type: {:s, 64}} = out, %T{type: {:u, 64}, data: data}) do
-    %{out | data: data}
+  # The result is a view, so it does not share a buffer handle with the input.
+  def bitcast(%{type: {:s, 64}} = out, %T{type: {:u, 64}} = tensor) do
+    tensor |> from_nx() |> Torchx.reshape(out.shape) |> to_nx(out)
   end
 
-  def bitcast(%{type: {:u, 64}} = out, %T{type: {:s, 64}, data: data}) do
-    %{out | data: data}
+  def bitcast(%{type: {:u, 64}} = out, %T{type: {:s, 64}} = tensor) do
+    tensor |> from_nx() |> Torchx.reshape(out.shape) |> to_nx(out)
   end
 
   # u16/u32 are double the size of s16/u32
@@ -1961,9 +2098,12 @@ defmodule Torchx.Backend do
         device_ref
       end
 
+    # Backend results are new tensors, so they do not inherit the donatable
+    # mark of the input the output template was copied from.
     %{
       t
-      | data: %__MODULE__{ref: check_shape_and_type!(t_tx, shape, type)}
+      | data: %__MODULE__{ref: check_shape_and_type!(t_tx, shape, type)},
+        donatable?: false
     }
   end
 
@@ -1985,6 +2125,28 @@ defmodule Torchx.Backend do
 
   # Helper to extract device from a torchx tensor reference
   defp device_from_ref({device, _ref}), do: device
+
+  defp device_kind(:cpu), do: :cpu
+  defp device_kind(:mps), do: :mps
+  defp device_kind({:cuda, _index}), do: :cuda
+  defp device_kind({device, _index}) when is_atom(device), do: device
+  defp device_kind(device) when is_atom(device), do: device
+
+  defp cuda_device_index({:cuda, index}) when is_integer(index) and index >= 0, do: index
+  defp cuda_device_index(_), do: 0
+
+  defp torch_byte_size(torch_type, shape) do
+    element_size =
+      case torch_type do
+        t when t in [:byte, :char, :bool, :float8_e5m2, :float8_e4m3fn] -> 1
+        t when t in [:short, :half, :brain] -> 2
+        t when t in [:int, :float] -> 4
+        t when t in [:long, :double, :complex] -> 8
+        :complex_double -> 16
+      end
+
+    Tuple.product(shape) * element_size
+  end
 
   defp to_torch_type({:f, 64}, :mps), do: raise(ArgumentError, "MPS does not support f64")
   defp to_torch_type({:c, 128}, :mps), do: raise(ArgumentError, "MPS does not support c128")
@@ -2082,7 +2244,7 @@ defmodule Torchx.Backend do
 
   not_possible =
     [count_leading_zeros: 2, population_count: 2] ++
-      [reduce: 5, window_reduce: 6, from_pointer: 5, to_pointer: 2]
+      [reduce: 5, window_reduce: 6]
 
   for {fun, arity} <- not_possible do
     args = Macro.generate_arguments(arity, __MODULE__)

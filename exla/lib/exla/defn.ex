@@ -38,113 +38,15 @@ defmodule EXLA.Defn do
 
   @doc false
   def __shard_jit__(key, mesh, vars, fun, args_list, options) do
-    input_shardings = options[:input_shardings]
-
-    # Validate that input_shardings is a list
-    if not is_list(input_shardings) do
-      raise ArgumentError,
-            "input_shardings are required for sharding in EXLA, see EXLA.shard_jit/3 for more information"
-    end
-
-    # Validate number of input_shardings matches number of parameters
-    num_params = length(vars)
-    num_shardings = length(input_shardings)
-
-    if num_shardings != num_params do
-      raise ArgumentError,
-            "expected #{num_params} input sharding configuration(s), got #{num_shardings}"
-    end
-
-    # Convert map format to list format and validate
-    {input_shardings_list, unsharded_shape_multipliers} =
-      convert_and_validate_input_shardings!(mesh, input_shardings, vars)
-
-    vars = calculate_unsharded_inputs(vars, unsharded_shape_multipliers)
-
-    options =
-      options
-      |> Keyword.put(:mesh, mesh)
-      |> Keyword.put(:input_shardings, input_shardings_list)
-
+    # By the time we get here, `Nx.Defn.Compiler.__shard_jit__/5` has already
+    # validated `options[:input_shardings]` (converting it to list format, one
+    # entry per tensor leaf) and adjusted `vars` to their unsharded (full
+    # logical) shapes, so containers (e.g. an Axon.ModelState) are handled
+    # transparently, just like they are for regular (non-sharded) `jit`.
+    options = Keyword.put(options, :mesh, mesh)
     compiled_fun = __compile__(key, vars, fun, options)
 
     compiled_fun.([args_list])
-  end
-
-  defp convert_and_validate_input_shardings!(mesh, input_shardings, vars) do
-    # Create a set of all available mesh axes
-    all_axes =
-      mesh.shape
-      |> tuple_size()
-      |> axes_for_rank()
-      |> MapSet.new()
-
-    # Convert and validate each input tensor's sharding spec
-    results =
-      Enum.zip_with(input_shardings, vars, fn input_sharding, var ->
-        unless is_map(input_sharding) do
-          raise ArgumentError,
-                "expected input sharding to be a map, got: #{inspect(input_sharding)}"
-        end
-
-        # Convert map format to list format
-        # Map: %{tensor_dim => [mesh_axes]}
-        # List: [[mesh_axes], [mesh_axes], ...]
-        tensor_rank = tuple_size(var.shape)
-
-        # Build a mapping from dimension indices to mesh axes
-        dim_to_axes_map =
-          Enum.reduce(input_sharding, %{}, fn {tensor_dim, mesh_axes}, acc ->
-            # Normalize tensor dimension (could be integer, negative integer, or atom name)
-            dim_index = Nx.axis_index(var, tensor_dim)
-
-            # Check for duplicate dimension specifications
-            if Map.has_key?(acc, dim_index) do
-              raise ArgumentError,
-                    "tensor dimension #{inspect(tensor_dim)} (index #{dim_index}) was specified multiple times"
-            end
-
-            Map.put(acc, dim_index, mesh_axes)
-          end)
-
-        # Convert to list format (one entry per tensor dimension)
-        dim_shardings_list =
-          for dim_idx <- 0..(tensor_rank - 1)//1 do
-            Map.get(dim_to_axes_map, dim_idx, [])
-          end
-
-        # Track which axes have been used for this specific tensor
-        {dim_shardings, _used_axes} =
-          Enum.map_reduce(dim_shardings_list, MapSet.new(), fn axis_list, used_axes ->
-            # For each dimension, check that axes are valid and not reused
-            Enum.each(axis_list, fn axis ->
-              if axis not in all_axes do
-                raise ArgumentError,
-                      "axis #{axis} is not valid for mesh with #{MapSet.size(all_axes)} axes"
-              end
-
-              if axis in used_axes do
-                raise ArgumentError, "axis #{axis} was used twice in the same input sharding"
-              end
-            end)
-
-            # Mark these axes as used
-            new_used_axes = Enum.reduce(axis_list, used_axes, &MapSet.put(&2, &1))
-
-            accumulated_dim_shardings =
-              Enum.reduce(axis_list, 1, fn axis, acc ->
-                acc * elem(mesh.shape, axis)
-              end)
-
-            {accumulated_dim_shardings, new_used_axes}
-          end)
-
-        {dim_shardings_list, dim_shardings}
-      end)
-
-    # Separate the list format (for MLIR) and multipliers (for shape calculation)
-    {list_format, multipliers} = Enum.unzip(results)
-    {list_format, multipliers}
   end
 
   @doc false
@@ -157,8 +59,17 @@ defmodule EXLA.Defn do
     {executable, {used_inputs, outputs, outfeed, _input_typespecs?}} =
       compile(key, vars, fun, compile_options, 0, [], callback)
 
-    if compile_options[:module_compilation] == :to_mlir do
-      throw({:mlir_module, executable.ref, MapSet.new(Map.keys(used_inputs)), outputs})
+    executable = bind_device(executable, compile_options)
+
+    case compile_options[:module_compilation] do
+      :to_mlir ->
+        throw({:mlir_module, executable.ref, MapSet.new(Map.keys(used_inputs)), outputs})
+
+      :to_executable ->
+        throw({:executable, executable})
+
+      _ ->
+        :ok
     end
 
     fn [args] ->
@@ -218,7 +129,8 @@ defmodule EXLA.Defn do
       callback_pid_value: callback_pid_value
     }
 
-    {res, cache} = recur_flatten(expr, state, new_cache(outfeed))
+    cache = lower_io_calls_in_order(expr, state, new_cache(outfeed))
+    {res, cache} = recur_flatten(expr, state, cache)
     outfeed = cache |> get_outfeed() |> Outfeed.close(function)
     Value.func_return(function, res)
     outfeed
@@ -234,15 +146,15 @@ defmodule EXLA.Defn do
          run_options,
          is_sharded?
        )
-       when Outfeed.will_outfeed(outfeed) or Outfeed.has_runtime_calls(outfeed) do
+       when Outfeed.has_infeed_flags(outfeed) or Outfeed.has_callbacks(outfeed) do
     if is_sharded? do
       raise ArgumentError, "outfeed is not supported for sharded execution yet"
     end
 
     {buffers, infeeds} =
       EXLA.Defn.Buffers.split_by_value(args, used_inputs, fn
-        arg, _i, nil -> EXLA.Defn.Buffers.from_nx!(arg, executable, true)
-        arg, i, _depth -> {i, EXLA.Defn.Buffers.from_nx!(arg, executable, false)}
+        arg, _i, nil -> EXLA.Defn.Buffers.from_nx!(arg, executable)
+        arg, i, _depth -> {i, EXLA.Defn.Buffers.from_nx!(arg, executable, transfer?: false)}
       end)
 
     infeeds = Map.new(infeeds)
@@ -262,12 +174,21 @@ defmodule EXLA.Defn do
     _ = EXLA.Defn.Lock.transfer(lock, fn -> send(runner, lock) end, outfeed_pid)
 
     receive do
-      {:DOWN, ^ref, _, _, _} ->
-        results = EXLA.Defn.Runner.read(runner)
+      {:DOWN, ^ref, _, _, down_reason} ->
+        runner_result = EXLA.Defn.Runner.read(runner)
 
-        Enum.map(results, fn result ->
-          EXLA.Defn.Buffers.to_nx!(result, outputs, executable.mesh)
-        end)
+        case {down_reason, runner_result} do
+          {{:shutdown, %EXLA.Defn.CallbackError{} = error}, _runner_result} ->
+            :erlang.raise(error.kind, error.reason, error.stacktrace)
+
+          {_down_reason, {:error, code, message}} ->
+            raise_run_error(executable, code, message)
+
+          {_down_reason, {:ok, results}} ->
+            Enum.map(results, fn result ->
+              EXLA.Defn.Buffers.to_nx!(result, outputs, executable.mesh)
+            end)
+        end
     end
   end
 
@@ -286,26 +207,54 @@ defmodule EXLA.Defn do
 
       # Check if args are pre-sliced (list of arglists for each partition)
       input_lists =
-        Enum.map(args, fn partition_args ->
+        Enum.with_index(args, fn partition_args, partition_index ->
+          # executable.device_id is -1 for sharded executables; use the partition index instead.
+          target_device_id = if is_sharded?, do: partition_index, else: executable.device_id
+
           EXLA.Defn.Buffers.filter_by_indexes(partition_args, used_inputs, fn arg, _i ->
-            EXLA.Defn.Buffers.from_nx!(arg, executable)
+            EXLA.Defn.Buffers.from_nx!(arg, executable, target_device_id: target_device_id)
           end)
         end)
 
-      EXLA.Executable.run(executable, input_lists, run_options)
-    else
-      [_ | _] = results ->
-        # For sharded execution, we get a list of results (one per partition)
-        Enum.map(results, fn result ->
-          EXLA.Defn.Buffers.to_nx!(result, outputs, executable.mesh)
-        end)
+      case EXLA.Executable.run(executable, input_lists, run_options) do
+        {:ok, results} ->
+          Enum.map(results, fn result ->
+            EXLA.Defn.Buffers.to_nx!(result, outputs, executable.mesh)
+          end)
+
+        {:error, code, message} ->
+          raise_run_error(executable, code, message)
+      end
     after
       EXLA.Defn.Lock.unlock(lock)
     end
   end
 
+  defp raise_run_error(executable, :resource_exhausted, message) do
+    raise EXLA.OutOfMemoryError.build(executable.client, executable.device_id, message)
+  end
+
+  defp raise_run_error(_executable, _code, message) do
+    raise RuntimeError, message: message
+  end
+
   defp run_key(%{client: %{platform: :host}, device_id: device_id}), do: [:host | device_id]
   defp run_key(%{client: %{ref: ref}, device_id: device_id}), do: [ref | device_id]
+
+  # Single-device host executables are compiled as portable, so one compilation
+  # can run on any host device; only the device it runs on varies per call.
+  defp bind_device(%{client: %{platform: :host}, device_id: id, mesh: nil} = executable, options)
+       when id >= 0 do
+    %{
+      executable
+      | device_id: Keyword.get(options, :device_id, executable.client.default_device_id)
+    }
+  end
+
+  defp bind_device(executable, _options), do: executable
+
+  defp device_agnostic(options, %{platform: :host}, nil), do: Keyword.delete(options, :device_id)
+  defp device_agnostic(options, _client, _mesh), do: options
 
   ## Compile
 
@@ -320,6 +269,7 @@ defmodule EXLA.Defn do
        ) do
     {cache, options} = Keyword.pop(options, :cache, true)
     {hooks, options} = Keyword.pop(options, :hooks, %{})
+
     {debug?, options} = Keyword.pop(options, :debug, false)
     {lazy_transfers, options} = Keyword.pop(options, :lazy_transfers, :opt_in)
 
@@ -333,16 +283,30 @@ defmodule EXLA.Defn do
             "input sharding configuration provided but no device mesh was provided"
     end
 
-    {args_key, reverse_args_identifiers} =
-      Enum.map_reduce(vars, [], fn var, acc ->
+    {args_key, {reverse_args_identifiers, donated_leaf_set, _idx}} =
+      Enum.map_reduce(vars, {[], MapSet.new(), 0}, fn var, acc ->
         Nx.Defn.Composite.traverse(var, acc, fn
-          %T{vectorized_axes: vectorized_axes} = t, acc ->
+          %T{vectorized_axes: vectorized_axes} = t, {acc, acc_donatable, idx} ->
             %T{type: type, shape: shape, names: names} = Nx.devectorize(t)
             identifier = {type, shape, names}
-            cache_key = {type, shape, names, vectorized_axes}
-            {cache_key, [identifier | acc]}
+            # Include donatable so donation sets miss the cache for non-donating ones.
+            cache_key = {type, shape, names, vectorized_axes, t.donatable?}
+
+            acc_donatable =
+              if t.donatable? do
+                MapSet.put(acc_donatable, idx)
+              else
+                acc_donatable
+              end
+
+            {cache_key, {[identifier | acc], acc_donatable, idx + 1}}
         end)
       end)
+
+    if MapSet.size(donated_leaf_set) > 0 and mesh != nil do
+      raise ArgumentError,
+            "buffer donation is not currently supported with sharded execution"
+    end
 
     disk_key = %{
       client: client.name,
@@ -361,12 +325,23 @@ defmodule EXLA.Defn do
           {{cache_fun, cache_fun}, Keyword.delete(options, EXLA)}
         end
 
-      {eval_time, {expr, {ref, outputs, {used_inputs, defined_hooks}}}} =
+      {eval_time, {expr, {ref, outputs, {used_inputs, defined_io_calls}}}} =
         :timer.tc(fn ->
           expr_cache_fun.({key, args_key, lazy_transfers}, fn ->
             expr = fun.(vars)
-            inputs_and_hooks = Outfeed.used_inputs_and_hooks(expr, used_inputs, lazy_transfers)
-            {expr, {make_ref(), Nx.to_template(expr), inputs_and_hooks}}
+
+            inputs_and_io_calls =
+              Outfeed.used_inputs_and_io_calls(expr, used_inputs, lazy_transfers)
+
+            # A parameter returned as is keeps the donatable mark of the
+            # argument behind it. The caller owns whatever comes back and has
+            # not asked to donate it again, so results are never donatable.
+            outputs =
+              expr
+              |> Nx.to_template()
+              |> Nx.Defn.Composite.traverse(&%{&1 | donatable?: false})
+
+            {expr, {make_ref(), outputs, inputs_and_io_calls}}
           end)
         end)
 
@@ -378,8 +353,11 @@ defmodule EXLA.Defn do
         )
       end
 
-      outfeed = Outfeed.new(hooks, defined_hooks)
-      comp_key = {ref, client.name, outfeed.used_hooks, lazy_transfers, options}
+      outfeed = Outfeed.new(hooks, defined_io_calls)
+
+      comp_key =
+        {ref, client.name, outfeed.used_io_call_names, lazy_transfers,
+         device_agnostic(options, client, mesh)}
 
       {comp_time, {evaled, {xla_time, executable, inputs_and_typespecs, outfeed}}} =
         :timer.tc(fn ->
@@ -407,10 +385,14 @@ defmodule EXLA.Defn do
             expr = Nx.Defn.Composite.traverse(expr, &Nx.devectorize/1)
             callback_pid_typespec = EXLA.Executable.callback_server_pid_typespec()
 
-            comp_typespecs =
-              for {i, typespec} <- inputs_and_typespecs, i >= used_buffers, do: typespec
+            user_args_with_leaf_index =
+              for {i, typespec} <- inputs_and_typespecs, i >= used_buffers, do: {i, typespec}
 
+            comp_typespecs = Enum.map(user_args_with_leaf_index, fn {_, ts} -> ts end)
             comp_typespecs = [callback_pid_typespec | comp_typespecs]
+
+            alias_pairs =
+              compute_alias_pairs!(donated_leaf_set, user_args_with_leaf_index, out_typespecs)
 
             EXLA.MLIR.Module.new(comp_typespecs, out_typespecs, fn builder ->
               # Add device mesh to module if provided
@@ -423,10 +405,15 @@ defmodule EXLA.Defn do
                 end)
               end
 
-              # Only create the token when we know it will actually be
-              # used, that is: streaming, lazy transfers or hooks
+              for {arg_index, output_index} <- alias_pairs do
+                Function.set_arg_aliasing(builder, arg_index, output_index)
+              end
+
+              # Only create the token when it will actually be used, that is:
+              # streaming (infeed/outfeed) or lazy transfers
+
               outfeed =
-                if reverse_infeeds != [] or hooks != %{} or defined_hooks != %{} do
+                if reverse_infeeds != [] do
                   outfeed
                   |> Outfeed.with_token(Value.create_token(builder))
                   |> Outfeed.add_infeeds(builder, reverse_infeeds)
@@ -487,32 +474,127 @@ defmodule EXLA.Defn do
         :telemetry.execute([:exla, :compilation], measurements, %{key: key})
       end
 
-      if evaled && cache, do: check_recompilation(key, args_key)
+      if evaled && cache, do: check_recompilation(key, args_key, outputs)
 
-      outfeed = Outfeed.with_user_hooks(outfeed, hooks)
+      outfeed = Outfeed.with_user_io_calls(outfeed, hooks)
+
       {executable, {used_inputs, outputs, outfeed, inputs_and_typespecs}}
     end)
   end
 
-  @recompilation_threshold 10
+  defp check_recompilation(key, args_key, outputs) do
+    threshold = Application.get_env(:exla, :check_recompilation, :infinity)
 
-  defp check_recompilation(key, args_key) do
-    {:module, mod} = :erlang.fun_info(key, :module)
-    {:new_index, idx} = :erlang.fun_info(key, :new_index)
-    count = EXLA.Defn.LockedCache.count({mod, idx, args_key})
+    if is_integer(threshold) do
+      {:module, mod} = :erlang.fun_info(key, :module)
+      {:new_index, idx} = :erlang.fun_info(key, :new_index)
+      {:env, env} = :erlang.fun_info(key, :env)
 
-    if count == @recompilation_threshold do
-      Logger.warning(
-        "EXLA has compiled #{inspect(key)} #{count} times with the same input " <>
-          "shapes. This typically means tensor values are being captured inside a " <>
-          "closure passed to defn, jit, or value_and_grad. Each distinct captured " <>
-          "value forces a full recompilation. Pass changing tensors as explicit " <>
-          "function arguments instead."
-      )
+      out_key =
+        [outputs]
+        |> Nx.Defn.Composite.flatten_list()
+        |> Enum.map(&{&1.type, &1.shape})
+
+      # Normalize the env by replacing %Nx.Tensor{} values with {type, shape}
+      # so the counter key is stable for same-shaped tensors but distinguishes
+      # closures that capture different non-tensor metadata (e.g. different block ops).
+      normalized_env = normalize_env(env)
+
+      count = EXLA.Defn.LockedCache.count({mod, idx, args_key, out_key, normalized_env})
+
+      if count == threshold do
+        Logger.warning(
+          "EXLA has compiled #{inspect(key)} #{count} times with the same input " <>
+            "shapes. This typically means tensor values are being captured inside a " <>
+            "closure passed to defn, jit, or value_and_grad. Each distinct captured " <>
+            "value forces a full recompilation. Pass changing tensors as explicit " <>
+            "function arguments instead."
+        )
+      end
     end
   end
 
+  defp normalize_env(env) when is_list(env), do: Enum.map(env, &normalize_env_value/1)
+
+  defp normalize_env_value(%Nx.Tensor{type: type, shape: shape}), do: {type, shape}
+
+  defp normalize_env_value(v) when is_list(v) do
+    map_improper_list(v, &normalize_env_value/1, [])
+  end
+
+  defp normalize_env_value(v) when is_tuple(v),
+    do: v |> Tuple.to_list() |> Enum.map(&normalize_env_value/1) |> List.to_tuple()
+
+  defp normalize_env_value(v) when is_map(v) and not is_struct(v),
+    do: Map.new(v, fn {k, val} -> {normalize_env_value(k), normalize_env_value(val)} end)
+
+  defp normalize_env_value(v), do: v
+
+  # Tail-recursive improper list map that handles both proper and improper lists.
+  defp map_improper_list([h | t], fun, acc) when is_list(t) do
+    map_improper_list(t, fun, [fun.(h) | acc])
+  end
+
+  defp map_improper_list([h | t], fun, acc) do
+    # t is not a list: improper tail
+    result = [fun.(h) | fun.(t)]
+    :lists.reverse(acc, result)
+  end
+
+  defp map_improper_list([], _fun, acc), do: :lists.reverse(acc)
+
   defp us_to_ms(time), do: Float.round(time / 1000, 1)
+
+  ## Buffer donation
+
+  defp compute_alias_pairs!(donated_leaf_set, user_args_with_leaf_index, out_typespecs) do
+    if MapSet.size(donated_leaf_set) == 0 do
+      []
+    else
+      # Map leaf index -> {0-based MLIR position among user args, typespec}.
+      positions =
+        user_args_with_leaf_index
+        |> Enum.with_index(fn {leaf_idx, ts}, k -> {leaf_idx, {k, ts}} end)
+        |> Map.new()
+
+      out_with_index = Enum.with_index(out_typespecs)
+
+      {pairs, _used_outs} =
+        donated_leaf_set
+        |> Enum.sort()
+        |> Enum.map_reduce(MapSet.new(), fn leaf_idx, used_outs ->
+          case Map.fetch(positions, leaf_idx) do
+            {:ok, {k, in_ts}} ->
+              out_idx =
+                Enum.find_value(out_with_index, fn {out_ts, j} ->
+                  if not MapSet.member?(used_outs, j) and
+                       out_ts.shape == in_ts.shape and out_ts.type == in_ts.type do
+                    j
+                  end
+                end)
+
+              case out_idx do
+                nil ->
+                  raise ArgumentError,
+                        "input marked for donation has no output with matching shape " <>
+                          "#{inspect(in_ts.shape)} and type #{inspect(in_ts.type)}; " <>
+                          "cannot alias this argument"
+
+                j ->
+                  # +1 accounts for the callback_pid arg prepended at MLIR index 0.
+                  {{k + 1, j}, MapSet.put(used_outs, j)}
+              end
+
+            :error ->
+              raise ArgumentError,
+                    "argument marked for donation is not used by the " <>
+                      "computation; only used inputs can be donated"
+          end
+        end)
+
+      pairs
+    end
+  end
 
   ## Operator handling
 
@@ -733,21 +815,37 @@ defmodule EXLA.Defn do
          %{client: client, builder: %Function{}} = state,
          cache
        ) do
-    {call_args, cache} = Enum.map_reduce(in_args, cache, &recur_operator(&1, state, &2))
+    # A container argument contributes its tensors to the compiled function's
+    # parameters in traversal order, matching the body's parameter positions.
+    {call_args, cache} =
+      in_args
+      |> Composite.flatten_list()
+      |> Enum.map_reduce(cache, &recur_operator(&1, state, &2))
 
     case EXLA.CustomCall.call(struct, out, in_args, client) do
       :skip ->
         default_block_implementation(struct, call_args, out, state, cache)
 
       {:ok, %CustomCallSpec{} = spec} ->
-        dictionary_entries =
-          case spec.attributes do
-            list when is_list(list) ->
+        backend_config =
+          case spec do
+            %{attributes: list} when is_list(list) ->
               list
 
-            other ->
+            %{attributes: config, api_version: version} when is_binary(config) and version < 4 ->
+              config
+
+            %{attributes: other} ->
               raise ArgumentError,
-                    "EXLA.CustomCall.Spec attributes must be a list of {binary_key, binary_attr} pairs, got: #{inspect(other)}"
+                    "EXLA.CustomCall.Spec attributes must be a list of {binary_key, binary_attr} pairs, or a binary with an api_version below 4, got: #{inspect(other)} with api_version #{inspect(spec.api_version)}"
+          end
+
+        mlir_attributes =
+          if is_list(spec.mlir_attributes) do
+            spec.mlir_attributes
+          else
+            raise ArgumentError,
+                  "EXLA.CustomCall.Spec mlir_attributes must be a list of {binary_key, binary_attr} pairs, got: #{inspect(spec.mlir_attributes)}"
           end
 
         call_args = cast_custom_call_operands(call_args, spec.operand_element_types)
@@ -758,7 +856,14 @@ defmodule EXLA.Defn do
           |> Enum.map(&expr_to_typespec/1)
 
         lowered =
-          Value.custom_call(call_args, out_typespecs, spec.call_target_name, dictionary_entries)
+          Value.custom_call(
+            call_args,
+            out_typespecs,
+            spec.call_target_name,
+            backend_config,
+            mlir_attributes,
+            spec.api_version
+          )
           |> wrap_tuple_result(out)
 
         {lowered, cache}
@@ -770,47 +875,69 @@ defmodule EXLA.Defn do
   end
 
   defp cached_recur_operator(
-         :runtime_call,
-         %T{data: %Expr{id: id, args: [tensor_expr, fun, out_template, opts]}} = expr,
-         %{client: %EXLA.Client{platform: :host}, callback_pid_value: callback_pid_value} =
+         :io_call,
+         %T{
+           data: %Expr{
+             id: id,
+             args: [tensor_expr, callback_spec, _template, _ref]
+           }
+         } = io_call_expr,
+         %{client: %EXLA.Client{platform: platform}, callback_pid_value: callback_pid_value} =
            state,
          cache
-       ) do
-    # Flatten the tensor_or_container expression into its tensor leaves so we
-    # can compile each as an independent operand to the host callback.
-    tensor_exprs = Composite.flatten_list([tensor_expr])
-
-    {arg_values, cache} =
-      Enum.map_reduce(tensor_exprs, cache, fn arg, cache ->
-        recur_operator(arg, state, cache) |> unwrap_single_tensor!()
+       )
+       when platform in [:host, :cuda] do
+    {reverse_arg_values, reverse_typespecs, cache, num_aliased} =
+      Composite.reduce(tensor_expr, {[], [], cache, 0}, fn %T{} = expr,
+                                                           {acc, typespecs, cache, num_aliased} ->
+        {value, cache} = recur_operator(expr, state, cache) |> unwrap_single_tensor!()
+        {[value | acc], [Value.get_typespec(value) | typespecs], cache, num_aliased + 1}
       end)
 
-    # Build a template container for the tensor_or_container argument so the
-    # callback server can reconstruct the full structure from a flat list of
-    # decoded tensors.
+    arg_values = Enum.reverse(reverse_arg_values)
+    leaf_typespecs = Enum.reverse(reverse_typespecs)
     arg_template = Nx.to_template(tensor_expr)
 
-    cache = add_runtime_callback(cache, {id, fun, out_template, arg_template, opts})
-
-    typespecs = container_to_typespecs(out_template)
+    cache = add_callback(cache, {id, callback_spec, nil, arg_template})
 
     unless callback_pid_value do
-      raise "internal bug: runtime_call callback pid operand is missing"
+      raise "internal bug: io_call callback pid operand is missing"
     end
 
-    results =
-      Value.runtime_call([callback_pid_value | arg_values], typespecs, id)
+    # Independent io_calls have no data dependency, so the compiler may run them in any
+    # order. Tie this one to the output of the previous io_call to keep the defined order.
+    [callback_pid_value | arg_values] =
+      order_after_last_io_call([callback_pid_value | arg_values], cache)
 
-    {wrap_tuple_result(results, expr), cache}
+    aliased_outputs =
+      Value.host_callback([callback_pid_value | arg_values], leaf_typespecs, id, num_aliased)
+
+    cache = put_last_io_call(cache, aliased_outputs)
+
+    {wrap_tuple_result(aliased_outputs, io_call_expr), cache}
+  end
+
+  defp cached_recur_operator(
+         :io_call,
+         _expr,
+         %{client: %EXLA.Client{platform: platform}},
+         _cache
+       ) do
+    raise """
+    Nx.io_call/3 is currently only supported for EXLA CPU (platform: :host) and CUDA (platform: :cuda),
+    but the active EXLA client is configured for platform #{inspect(platform)}.
+    Please run on the :host or :cuda client or wait for future segmentation-based support.
+    """
   end
 
   defp cached_recur_operator(
          :runtime_call,
          %T{data: %Expr{id: id, args: [tensor_expr, fun, out_template, opts]}} = expr,
-         %{client: %EXLA.Client{platform: :cuda}, callback_pid_value: callback_pid_value} =
+         %{client: %EXLA.Client{platform: platform}, callback_pid_value: callback_pid_value} =
            state,
          cache
-       ) do
+       )
+       when platform in [:host, :cuda] do
     tensor_exprs = Composite.flatten_list([tensor_expr])
 
     {arg_values, cache} =
@@ -819,17 +946,15 @@ defmodule EXLA.Defn do
       end)
 
     arg_template = Nx.to_template(tensor_expr)
-
-    cache = add_runtime_callback(cache, {id, fun, out_template, arg_template, opts})
-
     typespecs = container_to_typespecs(out_template)
+
+    cache = add_callback(cache, {id, fun, out_template, arg_template, opts})
 
     unless callback_pid_value do
       raise "internal bug: runtime_call callback pid operand is missing"
     end
 
-    results =
-      Value.runtime_call([callback_pid_value | arg_values], typespecs, id)
+    results = Value.runtime_call([callback_pid_value | arg_values], typespecs, id)
 
     {wrap_tuple_result(results, expr), cache}
   end
@@ -878,30 +1003,6 @@ defmodule EXLA.Defn do
     {[p, l, u], cache}
   end
 
-  defp cached_recur_operator(:attach_token, %T{data: %Expr{args: [token, expr]}}, state, cache) do
-    {op, cache} = recur_operator(expr, state, cache)
-    {_, cache} = recur_operator(token, state, cache)
-    {op, cache}
-  end
-
-  defp cached_recur_operator(:token, %T{data: %Expr{args: [token]}}, state, cache) do
-    builder = state.builder
-
-    cache =
-      List.foldr(token.hooks, cache, fn %{name: name, expr: expr}, cache ->
-        # First traverse the child because if it has hooks,
-        # we need to handle them first
-        {tuple, cache} = recur_flatten(expr, state, cache)
-
-        cache
-        |> get_outfeed()
-        |> Outfeed.maybe_add_function_hook(builder, tuple, name, expr)
-        |> then(&put_outfeed(cache, &1))
-      end)
-
-    {[], cache}
-  end
-
   defp cached_recur_operator(op, expr, state, cache) do
     {args, cache} = Tree.apply_args(expr, cache, &recur_operator(&1, state, &2))
     {to_operator(op, args, expr, state), cache}
@@ -934,26 +1035,14 @@ defmodule EXLA.Defn do
   end
 
   defp default_block_implementation(struct, call_args, expr, state, cache) do
-    %module{} = struct
-    key = computation_key(module, [struct | call_args])
+    # Block callbacks can return vectorized tensors. The compiled function
+    # signature includes those axes, just like its input operands.
+    expr = Composite.traverse(expr, &Nx.devectorize/1)
 
     {call_body, cache} =
-      case cache do
-        %{^key => computation} ->
-          {computation, cache}
+      block_computation(block_subfunction_description(struct), call_args, expr, state, cache)
 
-        %{} ->
-          {computation, cache} =
-            block_computation(
-              block_subfunction_description(struct),
-              call_args,
-              expr,
-              state,
-              cache
-            )
-
-          {computation, Map.put(cache, key, computation)}
-      end
+    call_args = [state.callback_pid_value | call_args]
 
     if token = get_token(cache) do
       typespecs = [Typespec.token() | container_to_typespecs(expr)]
@@ -1039,6 +1128,17 @@ defmodule EXLA.Defn do
 
   ## to_operator others
 
+  defp to_operator(:metadata, [op, %{barrier: true}], _ans, _state) do
+    case op do
+      %Value{} ->
+        [value] = Value.optimization_barrier([op])
+        value
+
+      op when is_tuple(op) ->
+        Value.optimization_barrier(Tuple.to_list(op))
+    end
+  end
+
   defp to_operator(:metadata, [op, _metadata], _ans, _state) do
     case op do
       %Value{} ->
@@ -1077,41 +1177,65 @@ defmodule EXLA.Defn do
     )
   end
 
+  # XLA on CUDA rejects complex convolutions, so we split them into real
+  # ones, as Torchx does. A convolution is a sliding dot product, so we can
+  # decompose the dot product of a complex-valued pair of tensors into dot
+  # products of their real and imaginary components.
+  #
+  # For example, given a tensor v = [a1+b1i c1+d1i] and a
+  # kernel k = [a2+b2i c2+d2i], we can expand the dot product into
+  # (a1+b1i)(a2+b2i) + (c1+d1i)(c2+d2i)
+  # = (a1a2 - b1b2) + (a1b2+a2b1)i + (c1c2 - d1d2) + (c1d2+c2d1)i
+  # = (a1a2 + c1c2) - (b1b2 + d1d2) + i[(a1b2 + c1d2) + (a2b1 + c2d1)]
+  # = ([a1 c1].[a2 c2] - [b1 d1].[b2 d2]) + i([a1 c1].[b2 d2] + [a2 c2].[b1 d1])
+  # = (real(v).real(k) - imag(v).imag(k)) + i(real(v).imag(k) + imag(v).real(k))
+  #
+  # With the result above, z = conv(t, k), where either t or k is complex, becomes:
+  #
+  #     real = conv(re(t), re(k)) - conv(im(t), im(k))
+  #     imag = conv(re(t), im(k)) + conv(im(t), re(k))
+  #     z = complex(real, imag)
+  defp to_operator(
+         :conv,
+         [operand, kernel, opts],
+         %{type: {:c, _} = output_type} = ans,
+         %{client: %EXLA.Client{platform: :cuda}} = state
+       ) do
+    real_type = Nx.Type.to_real(output_type)
+
+    operand = to_type(operand, output_type)
+    kernel = to_type(kernel, output_type)
+
+    operand_ts = Typespec.to_type(Value.get_typespec(operand), real_type)
+    kernel_ts = Typespec.to_type(Value.get_typespec(kernel), real_type)
+    part_ts = Typespec.to_type(expr_to_typespec(ans), real_type)
+
+    re_t = Value.real(operand, operand_ts)
+    im_t = Value.imag(operand, operand_ts)
+    re_k = Value.real(kernel, kernel_ts)
+    im_k = Value.imag(kernel, kernel_ts)
+
+    conv = &convolution(&1, &2, opts, state, part_ts)
+
+    real_part = Value.subtract(conv.(re_t, re_k), conv.(im_t, im_k), part_ts)
+    imag_part = Value.add(conv.(re_t, im_k), conv.(im_t, re_k), part_ts)
+
+    Value.complex(real_part, imag_part, expr_to_typespec(ans))
+  end
+
   defp to_operator(
          :conv,
          [operand, kernel, opts],
          ans,
          state
        ) do
-    padding = opts[:padding]
-    strides = opts[:strides]
-    input_dilation = opts[:input_dilation]
-    kernel_dilation = opts[:kernel_dilation]
-    feature_group_count = opts[:feature_group_size]
-    batch_group_count = opts[:batch_group_size]
-
     %{type: output_type} = ans
-
-    dimension_numbers =
-      {opts[:input_permutation], opts[:kernel_permutation], opts[:output_permutation]}
 
     # Ensure both types are floating
     operand = to_type(operand, output_type)
     kernel = to_type(kernel, output_type)
 
-    Value.convolution(
-      operand,
-      kernel,
-      strides,
-      padding,
-      input_dilation,
-      kernel_dilation,
-      dimension_numbers,
-      feature_group_count,
-      batch_group_count,
-      state.precision,
-      expr_to_typespec(ans)
-    )
+    convolution(operand, kernel, opts, state, expr_to_typespec(ans))
   end
 
   defp to_operator(
@@ -1135,6 +1259,17 @@ defmodule EXLA.Defn do
       |> Value.broadcast_in_dim(broadcast_axes(op_shape(on_false), shape), typespec)
 
     Value.select(pred, on_true, on_false, typespec)
+  end
+
+  defp to_operator(
+         :triangular_solve,
+         args,
+         %{type: {:f, 16}} = ans,
+         %{client: %EXLA.Client{platform: :cuda}} = state
+       ) do
+    :triangular_solve
+    |> to_operator(args, %{ans | type: {:f, 32}}, state)
+    |> to_type({:f, 16})
   end
 
   defp to_operator(:triangular_solve, [%Value{} = a, b, opts], %{type: type} = ans, _state) do
@@ -1728,7 +1863,7 @@ defmodule EXLA.Defn do
     )
   end
 
-  ## Cache and hook helpers helpers
+  ## Cache and io_call helpers
 
   defp no_token_cache(),
     do: %{__MODULE__ => Outfeed.empty()}
@@ -1747,14 +1882,59 @@ defmodule EXLA.Defn do
 
   defp get_token(%{__MODULE__ => outfeed}), do: outfeed.token
 
+  # The output of the last io_call lowered in the current region. Regions
+  # start from a fresh cache, so it never leaks into another function.
+  defp order_after_last_io_call(operands, cache) do
+    case cache do
+      %{{__MODULE__, :last_io_call} => %Value{} = last} ->
+        [_last | operands] = Value.optimization_barrier([last | operands])
+        operands
+
+      %{} ->
+        operands
+    end
+  end
+
+  defp put_last_io_call(cache, [%Value{} = output | _]),
+    do: Map.put(cache, {__MODULE__, :last_io_call}, output)
+
+  defp put_last_io_call(cache, _outputs), do: cache
+
+  # Lowers the io_calls of a region in the order they were defined, so that
+  # each one can wait for the previous one. Nested scopes lower their own.
+  defp lower_io_calls_in_order(expr, state, cache) do
+    {_seen, io_calls} = Composite.reduce(expr, {%{}, []}, &collect_io_calls/2)
+
+    io_calls
+    |> Enum.sort_by(fn %T{data: %Expr{args: [_, _, _, order]}} -> order end)
+    |> Enum.reduce(cache, fn io_call, cache ->
+      {_, cache} = recur_operator(io_call, state, cache)
+      cache
+    end)
+  end
+
+  # A cond runs only one branch, so its io_calls must stay inside the branch
+  defp collect_io_calls(%T{data: %Expr{id: id, op: :cond}}, {seen, io_calls}),
+    do: {Map.put(seen, id, true), io_calls}
+
+  defp collect_io_calls(%T{data: %Expr{id: id, op: op}} = t, {seen, io_calls}) do
+    if is_map_key(seen, id) do
+      {seen, io_calls}
+    else
+      acc = {Map.put(seen, id, true), if(op == :io_call, do: [t | io_calls], else: io_calls)}
+      {_, acc} = Tree.apply_args(t, :scope, acc, &{&1, collect_io_calls(&1, &2)})
+      acc
+    end
+  end
+
   defp get_outfeed(%{__MODULE__ => value}), do: value
 
   defp put_outfeed(cache, outfeed), do: %{cache | __MODULE__ => outfeed}
 
-  defp add_runtime_callback(cache, runtime_callback) do
+  defp add_callback(cache, callback) do
     cache
     |> get_outfeed()
-    |> Outfeed.add_runtime_callback(runtime_callback)
+    |> Outfeed.add_callback(callback)
     |> then(&put_outfeed(cache, &1))
   end
 
@@ -1862,7 +2042,8 @@ defmodule EXLA.Defn do
         expr
       end
 
-    {res, comp_cache} = recur_composite(expr, & &1, state, reset_token(cache, inner_token))
+    comp_cache = lower_io_calls_in_order(expr, state, reset_token(cache, inner_token))
+    {res, comp_cache} = recur_composite(expr, & &1, state, comp_cache)
 
     res =
       if type == :with_token do
@@ -1890,7 +2071,8 @@ defmodule EXLA.Defn do
   defp block_computation(description, args, expr, %{builder: %Function{}} = state, cache) do
     %Function{module: module, name: name} = subbuilder(state.builder, description)
 
-    arg_typespecs = Enum.map(args, &Value.get_typespec/1)
+    callback_pid_typespec = EXLA.Executable.callback_server_pid_typespec()
+    arg_typespecs = [callback_pid_typespec | Enum.map(args, &Value.get_typespec/1)]
     out_typespecs = container_to_typespecs(expr)
 
     outer_token = get_token(cache)
@@ -1914,16 +2096,19 @@ defmodule EXLA.Defn do
         {nil, args}
       end
 
+    [callback_pid_value | args] = args
     params = Enum.with_index(args, fn param, i -> {i, param} end)
 
     state = %{
       state
       | builder: function,
         params: Map.new(params),
-        scope_ids: Tree.scope_ids(expr)
+        scope_ids: Tree.scope_ids(expr),
+        callback_pid_value: callback_pid_value
     }
 
-    {res, comp_cache} = recur_composite(expr, state, reset_token(cache, inner_token))
+    comp_cache = lower_io_calls_in_order(expr, state, reset_token(cache, inner_token))
+    {res, comp_cache} = recur_composite(expr, state, comp_cache)
 
     if outer_token do
       Value.func_return(function, [get_token(comp_cache) | List.flatten(res)])
@@ -1932,21 +2117,6 @@ defmodule EXLA.Defn do
     end
 
     {function, merge_outfeed(cache, comp_cache)}
-  end
-
-  # The cache is built on top of call args because we need to handle pred/u8.
-  defp computation_key(op, args) do
-    keys =
-      Enum.map(args, fn
-        %Value{} = op ->
-          %Typespec{type: type, shape: shape} = Value.get_typespec(op)
-          {shape, type}
-
-        opts ->
-          opts
-      end)
-
-    {op, keys}
   end
 
   defp computation_arg_param({tuple, params}) when is_tuple(tuple) and is_list(params) do
@@ -2231,6 +2401,25 @@ defmodule EXLA.Defn do
 
   defp op_shape(%Value{} = op), do: Value.get_typespec(op).shape
 
+  defp convolution(operand, kernel, opts, state, typespec) do
+    dimension_numbers =
+      {opts[:input_permutation], opts[:kernel_permutation], opts[:output_permutation]}
+
+    Value.convolution(
+      operand,
+      kernel,
+      opts[:strides],
+      opts[:padding],
+      opts[:input_dilation],
+      opts[:kernel_dilation],
+      dimension_numbers,
+      opts[:feature_group_size],
+      opts[:batch_group_size],
+      state.precision,
+      typespec
+    )
+  end
+
   defp to_type(%Value{} = op, type) do
     typespec = Value.get_typespec(op)
 
@@ -2327,24 +2516,5 @@ defmodule EXLA.Defn do
 
   defp expr_to_typespec(expr) do
     Typespec.tensor(expr.type, expr.shape)
-  end
-
-  defp calculate_unsharded_inputs(vars, input_shardings) do
-    # We use only the first input list in the collection,
-    # and we just assume they all have the same deep shapes.
-
-    Enum.zip_with(vars, input_shardings, fn var, sharding ->
-      Nx.Defn.Composite.traverse(var, fn
-        %T{shape: shape} = t ->
-          # TODO: we need to decide how vectorization interacts with input shardings
-          updated_shape =
-            shape |> Tuple.to_list() |> Enum.zip_with(sharding, &*/2) |> List.to_tuple()
-
-          %{t | shape: updated_shape}
-
-        var ->
-          var
-      end)
-    end)
   end
 end

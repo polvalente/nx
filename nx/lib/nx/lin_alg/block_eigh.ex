@@ -10,12 +10,59 @@ defmodule Nx.LinAlg.BlockEigh do
   import Nx.Defn
 
   defn eigh(matrix, opts) do
-    matrix
-    |> Nx.revectorize([collapsed_axes: :auto],
-      target_shape: {Nx.axis_size(matrix, -2), Nx.axis_size(matrix, -1)}
-    )
-    |> decompose(opts)
-    |> revectorize_result(matrix)
+    result =
+      matrix
+      |> Nx.revectorize([collapsed_axes: :auto],
+        target_shape: {Nx.axis_size(matrix, -2), Nx.axis_size(matrix, -1)}
+      )
+      |> decompose(opts)
+      |> revectorize_result(matrix)
+
+    custom_grad(result, [matrix], fn result, g ->
+      eigh_grad(result, matrix, g)
+    end)
+  end
+
+  # Reverse-mode for A = Q diag(Λ) Qᴴ with distinct eigenvalues.
+  # See https://people.maths.ox.ac.uk/gilesm/files/NA-08-01.pdf
+  # Implementation verified against Jax
+  defnp eigh_grad({eigenvals, eigenvecs}, _input, {g_vals, g_vecs}) do
+    batch_axes = batch_axes(eigenvecs)
+    eye = eye_from_matrix(eigenvecs)
+    g_vals = broadcast_grad(g_vals, eigenvals)
+    g_vecs = broadcast_grad(g_vecs, eigenvecs)
+
+    # F_ij = 1/(λ_j - λ_i) for i ≠ j, 0 on the diagonal (JAX eigh JVP convention)
+    f = 1 / (eye + Nx.new_axis(eigenvals, -2) - Nx.new_axis(eigenvals, -1)) - eye
+
+    mid =
+      Nx.new_axis(g_vals, -1) * eye +
+        f * Nx.dot(Nx.LinAlg.adjoint(eigenvecs), [-1], batch_axes, g_vecs, [-2], batch_axes)
+
+    grad =
+      eigenvecs
+      |> Nx.dot([-1], batch_axes, mid, [-2], batch_axes)
+      |> Nx.dot([-1], batch_axes, Nx.LinAlg.adjoint(eigenvecs), [-2], batch_axes)
+
+    # Symmetrize: A is Hermitian/symmetric
+    [(grad + Nx.LinAlg.adjoint(grad)) / 2]
+  end
+
+  defnp broadcast_grad(g, template) do
+    if Nx.rank(g) == 0 do
+      Nx.broadcast(g, Nx.shape(template))
+    else
+      g
+    end
+  end
+
+  deftransformp batch_axes(t) do
+    rank = tuple_size(t.shape)
+    Enum.to_list(0..(rank - 3)//1)
+  end
+
+  deftransformp eye_from_matrix(t) do
+    Nx.eye(Nx.shape(t), type: Nx.type(t))
   end
 
   defnp decompose(matrix, opts) do
@@ -24,15 +71,17 @@ defmodule Nx.LinAlg.BlockEigh do
     if n > 1 do
       m_decompose(matrix, opts)
     else
-      {Nx.take_diagonal(Nx.real(matrix)), Nx.tensor([1], type: matrix.type)}
+      # derive the 1x1 eigenvector matrix from the input so it inherits
+      # the collapsed vectorized (batch) axes
+      {Nx.take_diagonal(Nx.real(matrix)), Nx.fill(matrix, 1)}
     end
   end
 
   defnp m_decompose(matrix, opts) do
-    eps = opts[:eps]
     max_iter = opts[:max_iter]
 
     type = Nx.Type.to_floating(Nx.type(matrix))
+    eps = resolve_eps(opts[:eps], type)
     matrix = Nx.as_type(matrix, type)
     {n, _} = Nx.shape(matrix)
     i_n = n - 1
@@ -98,13 +147,92 @@ defmodule Nx.LinAlg.BlockEigh do
         {w, v}
       end
 
+    {w, v} = refine(matrix, w, v)
+
     sort_ind = Nx.argsort(Nx.abs(w), direction: :desc)
 
-    w = Nx.take(w, sort_ind) |> approximate_zeros(eps)
-    v = Nx.take(v, sort_ind, axis: 1) |> approximate_zeros(eps)
+    w = Nx.take(w, sort_ind)
+    v = Nx.take(v, sort_ind, axis: 1)
+
+    # Eigenvector columns have unit norm, so their entries are compared with eps
+    # directly. Eigenvalues are compared relative to the largest one.
+    w = approximate_zeros(w, eps * Nx.reduce_max(Nx.abs(w)))
+    v = approximate_zeros(v, eps)
 
     {w, v}
   end
+
+  # By default the iteration runs until the off-diagonal norm is at the
+  # rounding level of the input type.
+  deftransformp resolve_eps(nil, type) do
+    type
+    |> Nx.Type.to_real()
+    |> Nx.Constants.epsilon(backend: Nx.BinaryBackend)
+    |> Nx.to_number()
+  end
+
+  deftransformp resolve_eps(eps, _type), do: eps
+
+  # One refinement step for the eigenpairs of the Hermitian matrix, after
+  # Ogita and Aishima, "Iterative refinement for symmetric eigenvalue
+  # decomposition", Japan J. Indust. Appl. Math. 35 (2018).
+  #
+  # The Jacobi rotations accumulate rounding error in the eigenvectors, and
+  # the error grows with the matrix size. With R = I - VᴴV and S = VᴴAV, the
+  # step updates V <- V (I + E) and takes the eigenvalues from the diagonal of S.
+  # It uses only matrix products, so it costs a fixed number of products on top
+  # of the sweeps and runs well on accelerators.
+  #
+  # For a pair of eigenvalues closer than the gap threshold, E is R / 2. This is
+  # a Newton-Schulz step: it restores orthogonality without dividing rounding
+  # error by a small gap. The refinement skips 16-bit types, where it
+  # cannot be told apart from rounding.
+  deftransformp refine(matrix, w, v) do
+    case Nx.Type.to_real(Nx.type(v)) do
+      {_, bits} when bits >= 32 -> refine_pairs(matrix, w, v)
+      _ -> {w, v}
+    end
+  end
+
+  defnp refine_pairs(matrix, w, v) do
+    vh = Nx.LinAlg.adjoint(v)
+    eye = Nx.eye(Nx.shape(v), type: Nx.type(v))
+
+    # Computed products are only Hermitian up to rounding. The update relies on
+    # the symmetry, so it is imposed here.
+    r = hermitian_part(eye - Nx.dot(vh, v))
+    s = hermitian_part(Nx.dot(vh, Nx.dot(matrix, v)))
+
+    r_diag = r |> Nx.take_diagonal() |> Nx.real()
+    s_diag = s |> Nx.take_diagonal() |> Nx.real()
+    lambda = s_diag / (1 - r_diag)
+
+    # Gaps below the threshold count as clusters. The threshold has to exceed
+    # sqrt(eps) * ||A||: a gap smaller than that turns rounding error in S
+    # into a first-order change of V.
+    sqrt_eps = Nx.sqrt(Nx.Constants.epsilon(Nx.type(lambda)))
+    matrix_norm = Nx.LinAlg.norm(matrix)
+    off_diagonal_norm = Nx.LinAlg.norm(s - s * eye)
+
+    threshold =
+      Nx.max(
+        2 * (off_diagonal_norm + matrix_norm * Nx.LinAlg.norm(r)),
+        sqrt_eps * matrix_norm
+      )
+
+    lambda_row = Nx.new_axis(lambda, 0)
+    gap = lambda_row - Nx.new_axis(lambda, 1)
+    separated = Nx.abs(gap) > threshold
+    safe_gap = Nx.select(separated, gap, 1)
+
+    e_separated = (s + lambda_row * r) / safe_gap
+    e = Nx.select(separated, e_separated, r / 2)
+    e = Nx.select(eye == 1, r / 2, e)
+
+    {Nx.as_type(lambda, Nx.type(w)), v + Nx.dot(v, e)}
+  end
+
+  defnp hermitian_part(matrix), do: (matrix + Nx.LinAlg.adjoint(matrix)) / 2
 
   deftransformp calculate_mid(i_n) do
     Range.size(0..i_n//2)
@@ -132,7 +260,12 @@ defmodule Nx.LinAlg.BlockEigh do
 
     t = 1 / (tau + Nx.select(tau >= 0, t, -t))
 
-    pred = Nx.abs(tr) <= 1.0e-5 * Nx.min(Nx.abs(br), Nx.abs(tl))
+    # Skip the rotation when the off-diagonal entry is below the rounding error
+    # of the diagonal. The 0.1 fudge factor comes from XLA, which uses the f32
+    # epsilon for every type, while here it follows the input type:
+    # https://github.com/openxla/xla/blob/fdefcb8be5d08923ec5d724eab3bd615931eb65e/xla/hlo/transforms/expanders/eigh_expander.cc#L130-L133
+    tiny = 0.1 * Nx.Constants.epsilon(Nx.type(tl))
+    pred = Nx.abs(tr) <= tiny * Nx.min(Nx.abs(br), Nx.abs(tl))
     t = Nx.select(pred, Nx.tensor(0, type: tl.type), t)
 
     c = 1.0 / Nx.sqrt(1.0 + t ** 2)

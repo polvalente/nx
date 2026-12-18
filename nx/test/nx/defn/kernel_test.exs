@@ -143,70 +143,45 @@ defmodule Nx.Defn.KernelTest do
     end
   end
 
-  describe "tokens" do
+  describe "io_calls" do
     defp zero_expr(), do: Nx.tensor(0, type: {:u, 8}, backend: Nx.Defn.Expr)
-    defp one_expr(), do: Nx.tensor(1, type: {:u, 8}, backend: Nx.Defn.Expr)
 
-    defp token_expr!(%T{
-           data: %Expr{
-             op: :attach_token,
-             args: [%T{data: %Expr{op: :token, args: [token]}}, expr]
-           }
-         }) do
-      {token, expr}
-    end
+    test "io_call/2,3" do
+      result = Nx.Defn.Kernel.io_call(zero_expr(), :a)
+      assert %T{data: %Expr{op: :io_call}} = result
+      assert inspect(result, safe: false) =~ "io_call"
+      assert inspect(result, safe: false) =~ "a:"
 
-    test "hook/2,3" do
-      {token, expr} = Nx.Defn.Kernel.hook(zero_expr(), :a) |> token_expr!()
-      assert [%{name: :a, callback: nil, expr: ^expr}] = token.hooks
-      assert expr == zero_expr()
+      result = Nx.Defn.Kernel.io_call(zero_expr(), &Function.identity/1)
+      assert %T{data: %Expr{op: :io_call}} = result
+      assert inspect(result, safe: false) =~ "io_call"
 
-      {token, expr} = Nx.Defn.Kernel.hook(zero_expr(), &Function.identity/1) |> token_expr!()
-      assert [%{name: name, callback: callback, expr: ^expr}] = token.hooks
-      assert callback == (&Function.identity/1)
-      assert expr == zero_expr()
-      assert "hook_" <> _ = Atom.to_string(name)
-
-      {token, expr} = Nx.Defn.Kernel.hook(zero_expr(), :a, &Function.identity/1) |> token_expr!()
-      assert [%{name: :a, callback: callback, expr: ^expr}] = token.hooks
-      assert callback == (&Function.identity/1)
-      assert expr == zero_expr()
-    end
-
-    test "hook_token/3,4" do
-      initial_token = Nx.Defn.Kernel.create_token()
-      {token, expr} = Nx.Defn.Kernel.hook_token(initial_token, zero_expr(), :a)
-      assert [%{name: :a, callback: nil, expr: ^expr}] = token.hooks
-      assert expr == zero_expr()
-
-      {token, expr} = Nx.Defn.Kernel.hook_token(initial_token, zero_expr(), &Function.identity/1)
-      assert [%{name: name, callback: callback, expr: ^expr}] = token.hooks
-      assert callback == (&Function.identity/1)
-      assert expr == zero_expr()
-      assert "hook_" <> _ = Atom.to_string(name)
-
-      {token, expr} =
-        Nx.Defn.Kernel.hook_token(initial_token, zero_expr(), :a, &Function.identity/1)
-
-      assert [%{name: :a, callback: callback, expr: ^expr}] = token.hooks
-      assert callback == (&Function.identity/1)
-      assert expr == zero_expr()
-
-      token = initial_token
-      {token, zero} = Nx.Defn.Kernel.hook_token(token, zero_expr(), &Function.identity/1)
-      {token, one} = Nx.Defn.Kernel.hook_token(token, one_expr(), :one)
-
-      assert [
-               %{name: :one, callback: nil, expr: ^one},
-               %{name: name, callback: callback, expr: ^zero}
-             ] = token.hooks
-
-      assert callback == (&Function.identity/1)
-      assert "hook_" <> _ = Atom.to_string(name)
+      result = Nx.Defn.Kernel.io_call(zero_expr(), :a, &Function.identity/1)
+      assert %T{data: %Expr{op: :io_call}} = result
+      assert inspect(result, safe: false) =~ "a:"
     end
   end
 
   describe "macros" do
+    test "defines runtime raise macros" do
+      macros = Nx.Defn.Kernel.__info__(:macros)
+      assert {:runtime_raise, 1} in macros
+      refute {:runtime_raise, 2} in macros
+      refute {:raise_if, 3} in macros
+      refute {:raise_if, 4} in macros
+    end
+
+    test "runtime_raise/1 requires a compile-time string" do
+      assert_raise ArgumentError, ~r/compile-time string/, fn ->
+        Code.eval_string("""
+        defmodule Nx.Defn.KernelTest.RuntimeRaiseNotString do
+          import Nx.Defn
+          defn go(t), do: runtime_raise(t)
+        end
+        """)
+      end
+    end
+
     test "raise outside of defn" do
       assert_raise RuntimeError,
                    "cannot invoke Nx.Defn.Kernel.if/2 because you are not inside a defn",

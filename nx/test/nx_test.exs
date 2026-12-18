@@ -1,12 +1,63 @@
 defmodule NxTest do
   use ExUnit.Case, async: true
 
-  import Nx.Helpers
+  import Nx.Testing
   import Nx, only: :sigils
 
   defp commute(a, b, fun) do
     fun.(a, b)
     fun.(b, a)
+  end
+
+  # Builds the bytes of a .npy file. `shape` is a list and `data` is the raw array payload.
+  defp npy_binary(descr, shape, data, opts \\ []) do
+    fortran_order = if opts[:fortran_order], do: "True", else: "False"
+
+    shape_string =
+      case shape do
+        [] -> "()"
+        [dim] -> "(#{dim},)"
+        dims -> "(#{Enum.join(dims, ", ")})"
+      end
+
+    header =
+      "{'descr': '#{descr}', 'fortran_order': #{fortran_order}, 'shape': #{shape_string}, }"
+
+    header_size = byte_size(header) + 1
+    padding = String.duplicate(" ", rem(64 - rem(10 + header_size, 64), 64))
+    header = header <> padding <> "\n"
+
+    case opts[:version] || 1 do
+      1 ->
+        <<0x93, "NUMPY", 1, 0, byte_size(header)::16-little, header::binary, data::binary>>
+
+      2 ->
+        <<0x93, "NUMPY", 2, 0, byte_size(header)::32-little, header::binary, data::binary>>
+    end
+  end
+
+  defp big_endian_binary(values, bits) do
+    for value <- values, into: <<>>, do: <<value::size(bits)-big>>
+  end
+
+  defp big_endian_float_binary(values, bits) do
+    for value <- values, into: <<>>, do: <<value::float-size(bits)-big>>
+  end
+
+  # Reverses the bytes of every `byte_size`-sized element.
+  defp swap_bytes(binary, byte_size) do
+    bits = byte_size * 8
+    for <<value::size(^bits)-little <- binary>>, into: <<>>, do: <<value::size(bits)-big>>
+  end
+
+  # Turns the output of `Nx.serialize/2` into the file a machine with the other
+  # byte order would write. `swap_size` is the byte size of each value to swap.
+  defp with_other_byte_order(serialized, swap_size) do
+    <<prefix::binary-size(3), endianness, size::64, term::binary-size(size), buffers::binary>> =
+      IO.iodata_to_binary(serialized)
+
+    <<prefix::binary, 1 - endianness, size::64, term::binary,
+      swap_bytes(buffers, swap_size)::binary>>
   end
 
   @doctypes [
@@ -486,6 +537,35 @@ defmodule NxTest do
                  [2.0, 2.0, 2.0, 2.0, 2.0, 2.0, 2.0, 2.0, 2.0, 2.0, 2.0]
                ])
     end
+
+    test "with a pad value of a wider type" do
+      pad_value = Nx.tensor(0.5, type: :f64)
+
+      for type <- [f: 8, f8_e4m3fn: 8, f: 16, bf: 16, f: 32, f: 64] do
+        t = Nx.tensor([1.0, 2.0], type: type)
+        assert Nx.pad(t, pad_value, [{1, 0, 0}]) == Nx.tensor([0.5, 1.0, 2.0], type: :f64)
+      end
+
+      for kind <- [:s, :u], width <- [2, 4, 8, 16, 32, 64] do
+        t = Nx.tensor([0, 1], type: {kind, width})
+        assert Nx.pad(t, 0.5, [{1, 0, 0}]) == Nx.tensor([0.5, 0.0, 1.0])
+      end
+
+      t1 = Nx.tensor(1)
+      assert Nx.pad(t1, 0.5, []) == Nx.tensor(1.0)
+
+      t2 = Nx.tensor([[1, 2], [3, 4]])
+
+      assert Nx.pad(t2, 0.5, [{1, 0, 0}, {0, 1, 1}]) ==
+               Nx.tensor([
+                 [0.5, 0.5, 0.5, 0.5],
+                 [1.0, 0.5, 2.0, 0.5],
+                 [3.0, 0.5, 4.0, 0.5]
+               ])
+
+      t3 = Nx.tensor([1, 2], type: :u8)
+      assert Nx.pad(t3, -1, [{1, 1, 0}]) == Nx.tensor([-1, 1, 2, -1], type: :s16)
+    end
   end
 
   describe "bitshift" do
@@ -623,6 +703,22 @@ defmodule NxTest do
   end
 
   describe "inspect" do
+    test "sub-byte integer tensors" do
+      assert inspect(Nx.tensor([1, 2, 3], type: {:u, 2})) == """
+             #Nx.Tensor<
+               u2[3]
+               [1, 2, 3]
+             >\
+             """
+
+      assert inspect(Nx.tensor([-1, 0, 1], type: {:s, 2})) == """
+             #Nx.Tensor<
+               s2[3]
+               [-1, 0, 1]
+             >\
+             """
+    end
+
     test "scalar" do
       assert inspect(Nx.tensor(123)) == """
              #Nx.Tensor<
@@ -770,10 +866,13 @@ defmodule NxTest do
              """
     end
 
-    test "cannot build an empty tensor" do
-      assert_raise(ArgumentError, "cannot build an empty tensor", fn ->
-        Nx.from_binary(<<>>, {:f, 64})
-      end)
+    test "an empty tensor" do
+      assert inspect(Nx.from_binary(<<>>, {:f, 64})) == """
+             #Nx.Tensor<
+               f64[0]
+               []
+             >\
+             """
     end
 
     test "all dimensions named" do
@@ -806,6 +905,56 @@ defmodule NxTest do
                  ]
                >\
                """
+    end
+
+    test "nx_precision custom option rounds floats to N decimal places" do
+      t = Nx.tensor([1.23456789, 0.1001674211615598], type: :f64)
+
+      assert inspect(t, custom_options: [nx_precision: 4]) == """
+             #Nx.Tensor<
+               f64[2]
+               [1.2346, 0.1002]
+             >\
+             """
+    end
+
+    test "nx_precision does not affect integer tensors" do
+      t = Nx.tensor([1, 2, 3], type: :s32)
+
+      assert inspect(t, custom_options: [nx_precision: 4]) == inspect(t)
+    end
+
+    test "nx_precision preserves NaN, Inf, and -Inf" do
+      t = Nx.tensor([:nan, :infinity, :neg_infinity], type: :f32)
+
+      assert inspect(t, custom_options: [nx_precision: 4]) == """
+             #Nx.Tensor<
+               f32[3]
+               [NaN, Inf, -Inf]
+             >\
+             """
+    end
+
+    test "nx_precision applies to complex component floats" do
+      t = Nx.tensor([Complex.new(1.23456, 2.34567)], type: :c64)
+
+      assert inspect(t, custom_options: [nx_precision: 3]) == """
+             #Nx.Tensor<
+               c64[1]
+               [1.235+2.346i]
+             >\
+             """
+    end
+
+    test "nx_precision with trailing zeros removed by :compact" do
+      t = Nx.tensor([1.0, 2.5], type: :f32)
+
+      assert inspect(t, custom_options: [nx_precision: 4]) == """
+             #Nx.Tensor<
+               f32[2]
+               [1.0, 2.5]
+             >\
+             """
     end
   end
 
@@ -1144,6 +1293,22 @@ defmodule NxTest do
     test "with mixed types and sizes" do
       assert Nx.put_slice(Nx.tensor([0.0, 0.0]), [0], Nx.tensor([1])) == Nx.tensor([1.0, 0.0])
     end
+
+    test "start indices length reports the shape and the indices" do
+      assert_raise ArgumentError,
+                   ~r/start indices for put_slice of shape \{2, 3\}.*got: \[0\]/,
+                   fn ->
+                     Nx.put_slice(Nx.iota({2, 3}), [0], Nx.iota({1, 1}))
+                   end
+    end
+
+    test "slice rank mismatch reports both shapes" do
+      assert_raise ArgumentError,
+                   ~r/slice shape \{3\}.*shape \{2, 3\}/,
+                   fn ->
+                     Nx.put_slice(Nx.iota({2, 3}), [0, 0], Nx.iota({3}))
+                   end
+    end
   end
 
   describe "access" do
@@ -1411,6 +1576,12 @@ defmodule NxTest do
       assert Nx.reshape(t, {2, 2}, names: [:x, :y]) ==
                Nx.tensor([[1, 2], [3, 4]], names: [:x, :y])
     end
+
+    test "raises ArgumentError for more than one :auto dimension" do
+      assert_raise ArgumentError,
+                   "only a single :auto dimension is allowed in reshape, got: {:auto, :auto}",
+                   fn -> Nx.reshape(Nx.iota({12}), {:auto, :auto}) end
+    end
   end
 
   describe "flatten" do
@@ -1442,6 +1613,21 @@ defmodule NxTest do
       assert Nx.broadcast(t, {2, 2}, names: [:x, :y]) ==
                Nx.tensor([[1, 2], [3, 4]], names: [:x, :y])
     end
+
+    test "axes length mismatch reports both shapes and the axes" do
+      assert_raise ArgumentError,
+                   ~r/axes \[0\].*shape \{2, 2\}.*broadcasting to \{2, 2, 2\}/,
+                   fn ->
+                     Nx.broadcast(Nx.iota({2, 2}), {2, 2, 2}, axes: [0])
+                   end
+    end
+  end
+
+  describe "fill/3" do
+    test "creates an integer value in the type of the result" do
+      t = Nx.tensor([1, 2], type: :s64)
+      assert Nx.fill(t, 2 ** 40) == Nx.tensor([2 ** 40, 2 ** 40], type: :s64)
+    end
   end
 
   describe "tensor/2" do
@@ -1451,10 +1637,41 @@ defmodule NxTest do
       assert Nx.tensor(:nan) == Nx.Constants.nan()
     end
 
-    test "raises for empty list" do
-      assert_raise(ArgumentError, "invalid value given to Nx.tensor/1, got: []", fn ->
-        Nx.tensor([])
-      end)
+    test "keeps integers at the bounds of the type" do
+      for {value, type} <- [{2 ** 31 - 1, :s32}, {-(2 ** 31), :s32}, {255, :u8}, {0, :u8}] do
+        assert Nx.to_number(Nx.tensor(value, type: type)) == value
+      end
+
+      assert Nx.type(Nx.tensor([2 ** 31 - 1, -(2 ** 31)])) == {:s, 32}
+    end
+
+    test "raises when an integer does not fit the type" do
+      assert_raise ArgumentError,
+                   "the integer 2147483648 does not fit in the type :s32, pass type: :s64 to hold it",
+                   fn -> Nx.tensor(2 ** 31) end
+
+      assert_raise ArgumentError, ~r/the integer -2147483649 does not fit in the type :s32/, fn ->
+        Nx.tensor([1, -(2 ** 31) - 1])
+      end
+
+      assert_raise ArgumentError, ~r/the integer 256 does not fit in the type :u8/, fn ->
+        Nx.tensor(256, type: :u8)
+      end
+
+      assert_raise ArgumentError, ~r/the integer -1 does not fit in the type :u32/, fn ->
+        Nx.tensor([0, -1], type: :u32)
+      end
+
+      assert_raise ArgumentError,
+                   ~r/the integer 1099511627776 does not fit in the type :s32/,
+                   fn ->
+                     Nx.Defn.jit(fn -> 2 ** 40 end).()
+                   end
+    end
+
+    test "builds a zero-size f32 tensor from an empty list" do
+      assert Nx.shape(Nx.tensor([])) == {0}
+      assert Nx.type(Nx.tensor([])) == {:f, 32}
     end
 
     test "raises for non-numeric list" do
@@ -1484,10 +1701,22 @@ defmodule NxTest do
   end
 
   describe "from_binary/3" do
-    test "raises for empty bitstring" do
-      assert_raise(ArgumentError, "cannot build an empty tensor", fn ->
-        Nx.from_binary("", {:u, 32})
-      end)
+    test "builds a zero-size tensor from an empty bitstring" do
+      assert Nx.shape(Nx.from_binary("", {:u, 32})) == {0}
+    end
+
+    test "round-trips sub-byte tensors whose binary is not byte-aligned" do
+      for {type, values} <- [
+            {{:u, 2}, [1, 2, 3]},
+            {{:u, 4}, [5, 10, 15]},
+            {{:s, 2}, [-1, 0, 1]}
+          ] do
+        tensor = Nx.tensor(values, type: type)
+        data = Nx.to_binary(tensor)
+
+        refute is_binary(data)
+        assert Nx.from_binary(data, type) == tensor
+      end
     end
   end
 
@@ -1704,6 +1933,12 @@ defmodule NxTest do
                  :nan,
                  :nan
                ])
+    end
+
+    test "reduces across trailing contiguous axes" do
+      t = Nx.iota({2, 3, 4})
+      assert_equal(Nx.reduce_max(t, axes: [2]), Nx.tensor([[3, 7, 11], [15, 19, 23]]))
+      assert_equal(Nx.reduce_max(t, axes: [1, 2]), Nx.tensor([11, 23]))
     end
   end
 
@@ -2275,6 +2510,72 @@ defmodule NxTest do
       t = Nx.tensor([1.0, 2.0, 3.0])
       assert t == Nx.clip(t, Nx.Constants.neg_infinity(), Nx.Constants.infinity())
     end
+
+    test "propagates NaN from any argument" do
+      nan = Nx.Constants.nan()
+
+      assert Nx.clip(Nx.tensor([:nan, 1.0, 5.0]), 0.0, 2.0) == Nx.tensor([:nan, 1.0, 2.0])
+      assert Nx.clip(Nx.tensor(1.0), nan, 2.0) == nan
+      assert Nx.clip(Nx.tensor(1.0), 0.0, nan) == nan
+    end
+  end
+
+  describe "sign/1" do
+    test "returns NaN for NaN" do
+      assert Nx.sign(Nx.tensor([:nan, -2.0, 0.0, 2.0])) == Nx.tensor([:nan, -1.0, 0.0, 1.0])
+    end
+  end
+
+  describe "log2/1" do
+    test "equals log/2 with base 2" do
+      for type <- [f: 16, f: 64, c: 64] do
+        t = Nx.tensor([2, 8, 1024], type: type)
+        assert Nx.log2(t) == Nx.log(t, 2)
+      end
+    end
+  end
+
+  describe "log10/1" do
+    test "equals log/2 with base 10" do
+      for type <- [f: 16, f: 64, c: 64] do
+        t = Nx.tensor([10, 100, 1000], type: type)
+        assert Nx.log10(t) == Nx.log(t, 10)
+      end
+    end
+  end
+
+  describe "log/2" do
+    test "keeps the input tensor's type when given a number base" do
+      for type <- [f: 8, f8_e4m3fn: 8, f: 16, bf: 16, f: 32, f: 64, c: 64, c: 128] do
+        t = Nx.tensor([3, 9], type: type)
+        assert Nx.type(Nx.log(t, 3)) == type
+      end
+    end
+
+    test "keeps the input tensor's f64 precision when given a number base" do
+      t = Nx.tensor([2.0, 8.0, 1024.0], type: :f64)
+
+      assert_all_close(Nx.log(t, 2), Nx.tensor([1.0, 3.0, 10.0], type: :f64),
+        atol: 1.0e-15,
+        rtol: 1.0e-15
+      )
+    end
+
+    test "merges types with a tensor base" do
+      t = Nx.tensor([4.0, 8.0])
+      result = Nx.log(t, Nx.tensor(2.0, type: :f64))
+
+      assert Nx.type(result) == {:f, 64}
+      assert_all_close(result, Nx.tensor([2.0, 3.0], type: :f64))
+    end
+
+    test "raises for a base that is not greater than 0 and different than 1" do
+      for base <- [0, -2, 1] do
+        assert_raise ArgumentError,
+                     "expected base to be greater than 0 and different than 1, got: #{inspect(base)}",
+                     fn -> Nx.log(Nx.tensor([2.0]), base) end
+      end
+    end
   end
 
   describe "concatenate/2" do
@@ -2783,6 +3084,101 @@ defmodule NxTest do
       tensor = Nx.tensor([[1], [2], [3]]) |> Nx.vectorize(:x)
       assert Nx.deserialize(Nx.serialize(tensor)) == tensor
     end
+
+    test "reads data written with the other byte order" do
+      cases = [
+        {Nx.tensor([1, -2, 258], type: :s16), 2},
+        {Nx.tensor([1, 2, 3], type: :s32), 4},
+        {Nx.tensor([1, -1, 2 ** 40], type: :s64), 8},
+        {Nx.tensor([0, 1, 258, 2 ** 32 - 1], type: :u32), 4},
+        {Nx.tensor([0.0, 1.5, -2.25], type: :f16), 2},
+        {Nx.tensor([0.0, 1.5, -2.25], type: :bf16), 2},
+        {Nx.tensor([0.0, 1.5, -2.25], type: :f32), 4},
+        {Nx.tensor([[1.5, -2.25], [0.0, 3.0]], type: :f64), 8},
+        {Nx.tensor([1, 2, 3], type: :u8), 1},
+        {Nx.tensor([-1, 0, 127], type: :s8), 1},
+        {Nx.tensor([[1], [2], [3]], type: :s32) |> Nx.vectorize(:x), 4}
+      ]
+
+      for {tensor, swap_size} <- cases do
+        tensor
+        |> Nx.serialize()
+        |> with_other_byte_order(swap_size)
+        |> Nx.deserialize()
+        |> assert_equal(tensor)
+      end
+    end
+
+    test "reads sub-byte data written with the other byte order" do
+      cases = [
+        Nx.tensor([1, 2, 3, 1], type: {:s, 4}),
+        Nx.tensor([0, 0, 3, 1, 0, 1, 2, 3], type: {:s, 4}),
+        Nx.tensor([1, -1, 0, 1], type: {:s, 2}),
+        Nx.tensor([1, 2, 0, 1], type: {:u, 2})
+      ]
+
+      for tensor <- cases do
+        tensor
+        |> Nx.serialize()
+        |> with_other_byte_order(1)
+        |> Nx.deserialize()
+        |> assert_equal(tensor)
+      end
+    end
+
+    test "reads complex data written with the other byte order" do
+      values = [Complex.new(1, 2), Complex.new(0, -3)]
+
+      # Each float of a complex number is stored in the byte order of the writer.
+      for {type, float_size} <- [{:c64, 4}, {:c128, 8}] do
+        tensor = Nx.tensor(values, type: type)
+
+        tensor
+        |> Nx.serialize()
+        |> with_other_byte_order(float_size)
+        |> Nx.deserialize()
+        |> assert_equal(tensor)
+      end
+    end
+
+    test "reads containers with different element sizes written with the other byte order" do
+      integers = Nx.tensor([1, 2, 3], type: :s32)
+      floats = Nx.tensor([1.5, 2.5], type: :f64)
+
+      <<prefix::binary-size(3), endianness, size::64, term::binary-size(size), _buffers::binary>> =
+        {integers, %{a: floats}} |> Nx.serialize() |> IO.iodata_to_binary()
+
+      buffers = swap_bytes(Nx.to_binary(integers), 4) <> swap_bytes(Nx.to_binary(floats), 8)
+
+      serialized =
+        <<prefix::binary, 1 - endianness, size::64, term::binary, buffers::binary>>
+
+      assert {deserialized_integers, %{a: deserialized_floats}} = Nx.deserialize(serialized)
+      assert_equal(deserialized_integers, integers)
+      assert_equal(deserialized_floats, floats)
+    end
+
+    test "reads the legacy format written with the other byte order" do
+      cases = [
+        {Nx.tensor([1, -2, 70_000], type: :s32), 4},
+        {Nx.tensor([1.5, -2.25], type: :f64), 8},
+        {Nx.tensor([1, 2, 3], type: :u8), 1}
+      ]
+
+      other_endianness = if System.endianness() == :little, do: :big, else: :little
+
+      for {tensor, swap_size} <- cases do
+        data = tensor |> Nx.to_binary() |> swap_bytes(swap_size)
+
+        legacy =
+          :erlang.term_to_binary(
+            {1, other_endianness,
+             {:tensor, Nx.shape(tensor), Nx.type(tensor), Nx.names(tensor), data}}
+          )
+
+        assert_equal(Nx.deserialize(legacy), tensor)
+      end
+    end
   end
 
   describe "load_numpy/1" do
@@ -2799,6 +3195,89 @@ defmodule NxTest do
       assert Nx.load_numpy!(File.read!("test/fixtures/numpy/1d_uint8.npy")) ==
                Nx.tensor([1, 2, 3], type: {:u, 8})
     end
+
+    test "loads big-endian integers" do
+      cases = [
+        {">i2", {:s, 16}, [-2, 0, 1, 258, -32_768]},
+        {">i4", {:s, 32}, [1, -2, 258, 70_000, -70_000]},
+        {">i8", {:s, 64}, [1, -1, 258, 2 ** 40]},
+        {">u2", {:u, 16}, [0, 1, 258, 65_535]},
+        {">u4", {:u, 32}, [0, 1, 258, 2 ** 32 - 1]},
+        {">u8", {:u, 64}, [0, 1, 258, 2 ** 64 - 1]}
+      ]
+
+      for {descr, {_, bits} = type, values} <- cases do
+        data = big_endian_binary(values, bits)
+
+        descr
+        |> npy_binary([length(values)], data)
+        |> Nx.load_numpy!()
+        |> assert_equal(Nx.tensor(values, type: type))
+      end
+    end
+
+    test "loads big-endian floats" do
+      cases = [
+        {">f2", {:f, 16}, [0.0, 1.5, -2.25]},
+        {">f4", {:f, 32}, [0.0, 1.5, -2.25, 1.0e10]},
+        {">f8", {:f, 64}, [0.0, 1.5, -2.25, 1.0e-300]}
+      ]
+
+      for {descr, {_, bits} = type, values} <- cases do
+        data = big_endian_float_binary(values, bits)
+
+        descr
+        |> npy_binary([length(values)], data)
+        |> Nx.load_numpy!()
+        |> assert_equal(Nx.tensor(values, type: type))
+      end
+    end
+
+    test "loads big-endian infinity and NaN" do
+      data = <<0x7C00::16, 0xFC00::16, 0x7E00::16>>
+
+      assert ">f2" |> npy_binary([3], data) |> Nx.load_numpy!() |> Nx.to_flat_list() ==
+               [:infinity, :neg_infinity, :nan]
+    end
+
+    test "loads big-endian arrays of any shape" do
+      ">i4"
+      |> npy_binary([2, 3], big_endian_binary([1, -2, 3, 70_000, 0, -70_000], 32))
+      |> Nx.load_numpy!()
+      |> assert_equal(Nx.tensor([[1, -2, 3], [70_000, 0, -70_000]], type: {:s, 32}))
+
+      ">i4"
+      |> npy_binary([], big_endian_binary([258], 32))
+      |> Nx.load_numpy!()
+      |> assert_equal(Nx.tensor(258, type: {:s, 32}))
+
+      ">f8"
+      |> npy_binary([0, 3], <<>>)
+      |> Nx.load_numpy!()
+      |> assert_equal(Nx.iota({0, 3}, type: {:f, 64}))
+
+      ">i4"
+      |> npy_binary([2, 3], big_endian_binary([1, 4, 2, 5, 3, 6], 32), fortran_order: true)
+      |> Nx.load_numpy!()
+      |> assert_equal(Nx.tensor([[1, 2, 3], [4, 5, 6]], type: {:s, 32}))
+
+      ">i4"
+      |> npy_binary([3], big_endian_binary([0, 1, 2], 32), version: 2)
+      |> Nx.load_numpy!()
+      |> assert_equal(Nx.tensor([0, 1, 2], type: {:s, 32}))
+    end
+
+    test "loads little-endian and single-byte arrays" do
+      "<i4"
+      |> npy_binary([3], <<1::32-little, 258::32-little, -2::32-little>>)
+      |> Nx.load_numpy!()
+      |> assert_equal(Nx.tensor([1, 258, -2], type: {:s, 32}))
+
+      "|i1"
+      |> npy_binary([3], <<-1, 0, 127>>)
+      |> Nx.load_numpy!()
+      |> assert_equal(Nx.tensor([-1, 0, 127], type: {:s, 8}))
+    end
   end
 
   describe "load_numpy_archive!/1" do
@@ -2813,6 +3292,22 @@ defmodule NxTest do
 
       assert Nx.load_numpy_archive!(File.read!("test/fixtures/numpy/archive_compressed.npz")) ==
                expected
+    end
+
+    test "loads big-endian arrays" do
+      files = [
+        {~c"a.npy", npy_binary(">i4", [3], big_endian_binary([0, 1, 258], 32))},
+        {~c"b.npy", npy_binary(">f8", [2], big_endian_float_binary([1.5, -2.25], 64))}
+      ]
+
+      for compression <- [[], :all] do
+        {:ok, {_, archive}} =
+          :zip.create(~c"archive.npz", files, [:memory, compress: compression])
+
+        assert [{"a", a}, {"b", b}] = Nx.load_numpy_archive!(archive)
+        assert_equal(a, Nx.tensor([0, 1, 258], type: {:s, 32}))
+        assert_equal(b, Nx.tensor([1.5, -2.25], type: {:f, 64}))
+      end
     end
   end
 
@@ -3321,6 +3816,37 @@ defmodule NxTest do
   end
 
   describe "select" do
+    # pred is smaller than the output, and on_false is smaller than, larger than or equal to
+    # on_true.
+    test "broadcasts a smaller pred, vectorized or not" do
+      pred = Nx.tensor([[1], [0]], type: :u8)
+      vectorized_pred = Nx.tensor([[[1], [0]], [[0], [1]]], type: :u8) |> Nx.vectorize(:x)
+
+      for {on_true, on_false, expected, expected_vectorized} <- [
+            {[[10, 20, 30], [40, 50, 60]], [1, 2, 3], [[10, 20, 30], [1, 2, 3]],
+             [[[10, 20, 30], [1, 2, 3]], [[1, 2, 3], [40, 50, 60]]]},
+            {[10, 20, 30], [[1, 2, 3], [4, 5, 6]], [[10, 20, 30], [4, 5, 6]],
+             [[[10, 20, 30], [4, 5, 6]], [[1, 2, 3], [10, 20, 30]]]},
+            {[[10, 20, 30], [40, 50, 60]], [[1, 2, 3], [4, 5, 6]], [[10, 20, 30], [4, 5, 6]],
+             [[[10, 20, 30], [4, 5, 6]], [[1, 2, 3], [40, 50, 60]]]}
+          ] do
+        on_true = Nx.tensor(on_true)
+        on_false = Nx.tensor(on_false)
+
+        assert_equal(Nx.select(pred, on_true, on_false), Nx.tensor(expected))
+
+        assert_equal(
+          Nx.select(vectorized_pred, on_true, on_false),
+          expected_vectorized |> Nx.tensor() |> Nx.vectorize(:x)
+        )
+      end
+    end
+
+    test "takes the names from a non-scalar pred" do
+      pred = Nx.tensor([1, 0, 1], type: :u8, names: [:y])
+      assert Nx.select(pred, Nx.iota({2, 3}, names: [:x, :z]), 0).names == [nil, :y]
+    end
+
     test "works with vectorized scalar pred" do
       pred = Nx.tensor([0, 1]) |> Nx.vectorize(x: 2)
       on_true = Nx.tensor([[0, 1, 2]])
@@ -3366,6 +3892,53 @@ defmodule NxTest do
       x_ifft = Nx.ifft(x_fft)
       assert_all_close(x, Nx.real(x_ifft), atol: 1.0e-8)
       assert_all_close(zeros, Nx.imag(x_ifft), atol: 1.0e-8)
+    end
+
+    test "restores axis order for 3D and 4D tensors along any axis" do
+      x3 = Nx.iota({2, 3, 4}, type: :f32)
+
+      for axis <- 0..2 do
+        actual = Nx.fft(x3, axis: axis)
+        assert Nx.shape(actual) == {2, 3, 4}
+
+        # Reference: move `axis` to last, run last-axis FFT, then invert the cyclic shift
+        fwd_perm = Enum.reject(0..2, &(&1 == axis)) ++ [axis]
+        inv_perm = Enum.map(0..2, fn i -> Enum.find_index(fwd_perm, &(&1 == i)) end)
+
+        expected =
+          x3 |> Nx.transpose(axes: fwd_perm) |> Nx.fft(axis: 2) |> Nx.transpose(axes: inv_perm)
+
+        assert_all_close(actual, expected, atol: 1.0e-5)
+        assert_all_close(Nx.real(Nx.ifft(actual, axis: axis)), x3, atol: 1.0e-5)
+      end
+
+      # Explicit length override with non-square shape along axis 0
+      x_len = Nx.iota({2, 3, 5}, type: :f32)
+      actual_len = Nx.fft(x_len, length: 4, axis: 0)
+      assert Nx.shape(actual_len) == {4, 3, 5}
+
+      expected_len =
+        x_len
+        |> Nx.transpose(axes: [1, 2, 0])
+        |> Nx.fft(length: 4, axis: 2)
+        |> Nx.transpose(axes: [2, 0, 1])
+
+      assert_all_close(actual_len, expected_len, atol: 1.0e-5)
+
+      # 4D tensor across all axes (axis 0 and 1 both fail under swap-based transpose)
+      x4 = Nx.iota({2, 3, 2, 4}, type: :f32)
+
+      for axis <- 0..3 do
+        actual = Nx.fft(x4, axis: axis)
+        fwd_perm = Enum.reject(0..3, &(&1 == axis)) ++ [axis]
+        inv_perm = Enum.map(0..3, fn i -> Enum.find_index(fwd_perm, &(&1 == i)) end)
+
+        expected =
+          x4 |> Nx.transpose(axes: fwd_perm) |> Nx.fft(axis: 3) |> Nx.transpose(axes: inv_perm)
+
+        assert_all_close(actual, expected, atol: 1.0e-5)
+        assert_all_close(Nx.real(Nx.ifft(actual, axis: axis)), x4, atol: 1.0e-5)
+      end
     end
   end
 
@@ -3627,6 +4200,32 @@ defmodule NxTest do
       t = Nx.tensor(3.14, type: :f64)
       result = Nx.slice(t, [], [])
       assert_in_delta Nx.to_number(result), 3.14, 1.0e-10
+    end
+  end
+
+  describe "slice shape errors" do
+    test "start indices length reports the shape and the indices" do
+      assert_raise ArgumentError,
+                   ~r/start indices for slice of shape \{2, 3\}.*got: \[0\]/,
+                   fn ->
+                     Nx.slice(Nx.iota({2, 3}), [0], [1, 1])
+                   end
+    end
+
+    test "lengths list reports the shape and the lengths" do
+      assert_raise ArgumentError,
+                   ~r/lengths for slice of shape \{2, 3\}.*got: \[1\]/,
+                   fn ->
+                     Nx.slice(Nx.iota({2, 3}), [0, 0], [1])
+                   end
+    end
+
+    test "strides list reports the shape and the strides" do
+      assert_raise ArgumentError,
+                   ~r/strides for slice of shape \{2, 3\}.*got: \[1\]/,
+                   fn ->
+                     Nx.slice(Nx.iota({2, 3}), [0, 0], [1, 1], strides: [1])
+                   end
     end
   end
 end

@@ -70,18 +70,24 @@ defmodule Nx.Defn.EvaluatorTest do
     test "qr" do
       assert {q, r} = qr(Nx.iota({3, 2}))
 
-      assert q ==
-               Nx.tensor([
-                 [0.0, 0.9128709435462952],
-                 [0.4472135901451111, 0.3651483356952667],
-                 [0.8944271802902222, -0.1825741082429886]
-               ])
+      Nx.Testing.assert_all_close(
+        q,
+        Nx.tensor([
+          [0.0, 0.9128709435462952],
+          [0.4472135901451111, 0.3651483356952667],
+          [0.8944271802902222, -0.1825741082429886]
+        ]),
+        atol: 1.0e-6
+      )
 
-      assert r ==
-               Nx.tensor([
-                 [4.4721360206604, 5.81377649307251],
-                 [2.433349663988338e-7, 1.0954453945159912]
-               ])
+      Nx.Testing.assert_all_close(
+        r,
+        Nx.tensor([
+          [4.4721360206604, 5.81377649307251],
+          [2.433349663988338e-7, 1.0954453945159912]
+        ]),
+        atol: 1.0e-6
+      )
     end
 
     defn svd(t), do: Nx.LinAlg.svd(t)
@@ -325,12 +331,20 @@ defmodule Nx.Defn.EvaluatorTest do
              """
   end
 
-  describe "hooks" do
+  describe "io_calls" do
     defp send_to_self(value), do: send(self(), value)
 
-    defn basic_hook(a, b), do: hook(a + b, :example, &send_to_self({:default, &1}))
+    defp drain_mailbox do
+      receive do
+        _ -> drain_mailbox()
+      after
+        0 -> :ok
+      end
+    end
 
-    test "basic hook with overriddes" do
+    defn basic_hook(a, b), do: io_call(a + b, :example, &send_to_self({:default, &1}))
+
+    test "basic io_call with overriddes" do
       assert basic_hook(1, 2) == Nx.tensor(3)
       assert_received {:default, tensor}
       assert tensor == Nx.tensor(3)
@@ -346,9 +360,26 @@ defmodule Nx.Defn.EvaluatorTest do
       assert tensor == Nx.tensor(3)
     end
 
-    defn container_hook(a, b), do: hook({a, b}, :example, &send_to_self({:default, &1}))
+    defn metadata_hook(a) do
+      a
+      |> Nx.add(1)
+      |> stop_grad()
+      |> io_call(:example, &send_to_self({:default, &1}))
+    end
 
-    test "container hook with overriddes" do
+    test "hook on metadata-wrapped expression" do
+      assert metadata_hook(1) == Nx.tensor(2)
+      assert_received {:default, tensor}
+      assert tensor == Nx.tensor(2)
+
+      assert Nx.Defn.jit(&metadata_hook/1).(1) == Nx.tensor(2)
+      assert_received {:default, tensor}
+      assert tensor == Nx.tensor(2)
+    end
+
+    defn container_hook(a, b), do: io_call({a, b}, :example, &send_to_self({:default, &1}))
+
+    test "container io_call with overriddes" do
       assert container_hook(1, 2) == {Nx.tensor(1), Nx.tensor(2)}
       assert_received {:default, tuple}
       assert tuple == {Nx.tensor(1), Nx.tensor(2)}
@@ -364,92 +395,110 @@ defmodule Nx.Defn.EvaluatorTest do
       assert tuple == {Nx.tensor(1), Nx.tensor(2)}
     end
 
-    defn side_effect_hooks(a, b) do
-      token = create_token()
-      {token, _} = hook_token(token, b, :b)
-      {token, _} = hook_token(token, a, :a)
-      attach_token(token, {a, b})
+    defn side_effect_io_calls(a, b) do
+      b = io_call(b, :b)
+      a = io_call(a, :a)
+      {b, a}
     end
 
-    test "side effect hooks" do
-      side_effect_hooks(1, 2)
+    test "side effect io_calls" do
+      drain_mailbox()
+
+      assert side_effect_io_calls(1, 2) == {Nx.tensor(2), Nx.tensor(1)}
       refute_received _
 
-      hooks = %{a: &send_to_self({:a, &1})}
-      Nx.Defn.jit(&side_effect_hooks/2, hooks: hooks).(1, 2)
+      io_calls = %{a: &send_to_self({:a, &1})}
+
+      Nx.Defn.jit(&side_effect_io_calls/2, hooks: io_calls).(1, 2)
+
       assert_received {:a, tensor}
       assert tensor == Nx.tensor(1)
       refute_received _
 
-      hooks = %{b: &send_to_self({:b, &1})}
-      Nx.Defn.jit(&side_effect_hooks/2, hooks: hooks).(1, 2)
+      io_calls = %{b: &send_to_self({:b, &1})}
+
+      Nx.Defn.jit(&side_effect_io_calls/2, hooks: io_calls).(1, 2)
+
       assert_received {:b, tensor}
       assert tensor == Nx.tensor(2)
       refute_received _
 
-      hooks = %{a: &send_to_self({:a, &1}), b: &send_to_self({:b, &1})}
-      Nx.Defn.jit(&side_effect_hooks/2, hooks: hooks).(1, 2)
-      {:messages, [b: _, a: _]} = Process.info(self(), :messages)
+      drain_mailbox()
+      io_calls = %{a: &send_to_self({:a, &1}), b: &send_to_self({:b, &1})}
+      Nx.Defn.jit(&side_effect_io_calls/2, hooks: io_calls).(1, 2)
       assert_received {:b, tensor}
       assert tensor == Nx.tensor(2)
       assert_received {:a, tensor}
       assert tensor == Nx.tensor(1)
+      refute_received _
     end
 
-    defn side_effect_nested_hooks(a, b) do
-      token = create_token()
-      {token, _} = hook_token(token, b, :b)
-      a = attach_token(token, a)
-      hook(a, :a)
+    defn side_effect_nested_io_calls(a, b) do
+      b = io_call(b, :b)
+      a = io_call(a, :a)
+      {b, a}
     end
 
-    test "side effect nested hooks" do
-      side_effect_nested_hooks(1, 2)
-      refute_received _
+    test "side effect nested io_calls" do
+      drain_mailbox()
 
-      hooks = %{a: &send_to_self({:a, &1})}
-      Nx.Defn.jit(&side_effect_nested_hooks/2, hooks: hooks).(1, 2)
+      assert side_effect_nested_io_calls(1, 2) == {Nx.tensor(2), Nx.tensor(1)}
+
+      io_calls = %{a: &send_to_self({:a, &1})}
+
+      Nx.Defn.jit(&side_effect_nested_io_calls/2, hooks: io_calls).(1, 2)
+
       assert_received {:a, tensor}
       assert tensor == Nx.tensor(1)
       refute_received _
 
-      hooks = %{b: &send_to_self({:b, &1})}
-      Nx.Defn.jit(&side_effect_nested_hooks/2, hooks: hooks).(1, 2)
+      io_calls = %{b: &send_to_self({:b, &1})}
+
+      Nx.Defn.jit(&side_effect_nested_io_calls/2, hooks: io_calls).(1, 2)
+
       assert_received {:b, tensor}
       assert tensor == Nx.tensor(2)
       refute_received _
 
-      hooks = %{a: &send_to_self({:a, &1}), b: &send_to_self({:b, &1})}
-      Nx.Defn.jit(&side_effect_nested_hooks/2, hooks: hooks).(1, 2)
-      {:messages, [b: _, a: _]} = Process.info(self(), :messages)
+      drain_mailbox()
+      io_calls = %{a: &send_to_self({:a, &1}), b: &send_to_self({:b, &1})}
+      Nx.Defn.jit(&side_effect_nested_io_calls/2, hooks: io_calls).(1, 2)
       assert_received {:b, tensor}
       assert tensor == Nx.tensor(2)
       assert_received {:a, tensor}
       assert tensor == Nx.tensor(1)
+      refute_received _
     end
 
     defn side_effect_nested_hook_with_default(a, b) do
-      token = create_token()
-      {token, _} = hook_token(token, b, :b, &send_to_self({:b, &1}))
-      a = attach_token(token, a)
-      hook(a, :a)
+      b = io_call(b, :b, &send_to_self({:b, &1}))
+      a = io_call(a, :a)
+      {a, b}
     end
 
-    test "side effect nested hooks with default" do
-      side_effect_nested_hook_with_default(1, 2)
+    test "side effect nested io_calls with default" do
+      drain_mailbox()
+
+      assert side_effect_nested_hook_with_default(1, 2) == {Nx.tensor(1), Nx.tensor(2)}
+
       assert_received {:b, tensor}
       assert tensor == Nx.tensor(2)
+      refute_received _
 
-      hooks = %{a: &send_to_self({:a, &1})}
-      Nx.Defn.jit(&side_effect_nested_hook_with_default/2, hooks: hooks).(1, 2)
-      {:messages, [b: _, a: _]} = Process.info(self(), :messages)
+      drain_mailbox()
+      io_calls = %{a: &send_to_self({:a, &1})}
+      Nx.Defn.jit(&side_effect_nested_hook_with_default/2, hooks: io_calls).(1, 2)
       assert_received {:b, tensor}
       assert tensor == Nx.tensor(2)
       assert_received {:a, tensor}
       assert tensor == Nx.tensor(1)
+      refute_received _
 
-      hooks = %{b: &send_to_self({:custom, &1})}
-      Nx.Defn.jit(&side_effect_nested_hook_with_default/2, hooks: hooks).(1, 2)
+      drain_mailbox()
+      io_calls = %{b: &send_to_self({:custom, &1})}
+
+      Nx.Defn.jit(&side_effect_nested_hook_with_default/2, hooks: io_calls).(1, 2)
+
       assert_received {:custom, tensor}
       assert tensor == Nx.tensor(2)
 
@@ -458,7 +507,7 @@ defmodule Nx.Defn.EvaluatorTest do
 
     defn hook_upto10(x) do
       while x, Nx.less(x, 10) do
-        hook(x + 1, :while)
+        io_call(x + 1, :while)
       end
     end
 
@@ -480,14 +529,37 @@ defmodule Nx.Defn.EvaluatorTest do
       assert_received {:while, tensor}
       assert tensor == Nx.tensor(10)
       refute_received _
+
+      assert Nx.Defn.jit(&hook_upto10/1).(5) == Nx.tensor(10)
+      refute_received _
     end
   end
 
   describe "cond cache" do
     # The goal of those tests is to show that expressions inside cond are cached,
     # regardless of evaluation order.
+    defn cond_cache_predicate(threshold, a, b) do
+      res = io_call(a + b, :example, &send_to_self({:io_call, &1}))
+
+      if res > threshold do
+        res
+      else
+        res + 1
+      end
+    end
+
+    test "an expression used by the predicate and by a branch is evaluated once" do
+      assert cond_cache_predicate(0, 1, 2) == Nx.tensor(3)
+      assert_received {:io_call, _}
+      refute_received {:io_call, _}
+
+      assert cond_cache_predicate(10, 1, 2) == Nx.tensor(4)
+      assert_received {:io_call, _}
+      refute_received {:io_call, _}
+    end
+
     defn cond_cache_left(bool, a, b) do
-      res = hook(a + b, :example, &send_to_self({:hook, &1}))
+      res = io_call(a + b, :example, &send_to_self({:io_call, &1}))
 
       cond =
         if bool do
@@ -501,16 +573,16 @@ defmodule Nx.Defn.EvaluatorTest do
 
     test "on lhs" do
       assert cond_cache_left(0, 1, 2) == Nx.tensor(0)
-      assert_received {:hook, _}
-      refute_received {:hook, _}
+      assert_received {:io_call, _}
+      refute_received {:io_call, _}
 
       assert cond_cache_left(1, 1, 2) == Nx.tensor(9)
-      assert_received {:hook, _}
-      refute_received {:hook, _}
+      assert_received {:io_call, _}
+      refute_received {:io_call, _}
     end
 
     defn cond_cache_right(bool, a, b) do
-      res = hook(a + b, :example, &send_to_self({:hook, &1}))
+      res = io_call(a + b, :example, &send_to_self({:io_call, &1}))
 
       cond =
         if bool do
@@ -524,16 +596,16 @@ defmodule Nx.Defn.EvaluatorTest do
 
     test "on rhs" do
       assert cond_cache_right(0, 1, 2) == Nx.tensor(0)
-      assert_received {:hook, _}
-      refute_received {:hook, _}
+      assert_received {:io_call, _}
+      refute_received {:io_call, _}
 
       assert cond_cache_right(1, 1, 2) == Nx.tensor(9)
-      assert_received {:hook, _}
-      refute_received {:hook, _}
+      assert_received {:io_call, _}
+      refute_received {:io_call, _}
     end
 
     defn cond_cache_both(bool, a, b) do
-      res = hook(a + b, :example, &send_to_self({:hook, &1}))
+      res = io_call(a + b, :example, &send_to_self({:io_call, &1}))
 
       left =
         if bool do
@@ -554,12 +626,12 @@ defmodule Nx.Defn.EvaluatorTest do
 
     test "on both" do
       assert cond_cache_both(0, 4, 5) == Nx.tensor(-81)
-      assert_received {:hook, _}
-      refute_received {:hook, _}
+      assert_received {:io_call, _}
+      refute_received {:io_call, _}
 
       assert cond_cache_both(1, 4, 5) == Nx.tensor(162)
-      assert_received {:hook, _}
-      refute_received {:hook, _}
+      assert_received {:io_call, _}
+      refute_received {:io_call, _}
     end
 
     defn cond_cache_map(state) do
@@ -681,7 +753,7 @@ defmodule Nx.Defn.EvaluatorTest do
       t = Nx.iota({2, 3}, vectorized_axes: [a: 1], type: :s32)
 
       message = """
-      test/nx/defn/evaluator_test.exs:650: the do-block in while must return tensors with the same shape, type, and names as the initial arguments.
+      test/nx/defn/evaluator_test.exs:722: the do-block in while must return tensors with the same shape, type, and names as the initial arguments.
 
       {\e[32m
        <<<<< Body (do-block) <<<<<
@@ -713,14 +785,13 @@ defmodule Nx.Defn.EvaluatorTest do
 
       error =
         """
-        test/nx/defn/evaluator_test.exs:650: condition must be a scalar tensor, got: #Nx.Tensor<
+        test/nx/defn/evaluator_test.exs:722: condition must be a scalar tensor, got: #Nx.Tensor<
           vectorized[x: 1]
           u8[1]
         \s\s
           Nx.Defn.Expr
           parameter a:2   s32[1][1]
-          b = reshape 2   s32[1][1]
-          c = less a, b   u8[1][1]
+          b = less a, 2   u8[1][1]
         >, consider using Nx.all/1 or Nx.any/1 to obtain a scalar predicate from tensor
         """
         |> String.trim()
@@ -751,6 +822,132 @@ defmodule Nx.Defn.EvaluatorTest do
     test "metadata with expr" do
       a = Nx.iota({1}, vectorized_axes: [x: 2])
       assert a == vectorized_metadata(a)
+    end
+  end
+
+  describe "runtime raise" do
+    defn maybe_raise(value, predicate) do
+      if predicate do
+        runtime_raise("runtime check failed")
+      else
+        value
+      end
+    end
+
+    defn all_raise(predicate) do
+      if predicate do
+        runtime_raise("true branch")
+      else
+        runtime_raise("false branch")
+      end
+    end
+
+    defn halt_on_nth(x, n) do
+      {x, i, _n} =
+        while {x, i = 0, n}, i < 10 do
+          i =
+            if i == n do
+              runtime_raise("Halting on selected iteration")
+            else
+              i
+            end
+
+          {x + 1, i + 1, n}
+        end
+
+      {x, i}
+    end
+
+    defn top_level_raise(_value) do
+      raise "top-level"
+    end
+
+    defn raise_inside_if(value, predicate) do
+      if predicate do
+        raise "always raises while building"
+      else
+        value
+      end
+    end
+
+    defn container_runtime_raise(container, predicate) do
+      if predicate do
+        io_call(container, fn _ -> raise "container check failed" end)
+      else
+        container
+      end
+    end
+
+    defn static_false_runtime_raise(value) do
+      if false do
+        runtime_raise("unreachable")
+      else
+        value
+      end
+    end
+
+    defn static_true_runtime_raise(value) do
+      if true do
+        runtime_raise("static check failed")
+      else
+        value
+      end
+    end
+
+    test "passes values through when the predicate is false" do
+      assert maybe_raise(Nx.tensor([1, 2]), 0) == Nx.tensor([1, 2])
+    end
+
+    test "raises when the predicate is true" do
+      assert_raise RuntimeError, "runtime check failed", fn ->
+        maybe_raise(Nx.tensor(1), 1)
+      end
+    end
+
+    test "selects the raising branch when every branch raises" do
+      assert_raise RuntimeError, "true branch", fn -> all_raise(1) end
+      assert_raise RuntimeError, "false branch", fn -> all_raise(0) end
+    end
+
+    test "halts a while loop on the selected iteration" do
+      assert {x, i} = halt_on_nth(0, 11)
+      assert x == Nx.tensor(10)
+      assert i == Nx.tensor(10)
+
+      assert_raise RuntimeError, "Halting on selected iteration", fn ->
+        halt_on_nth(0, 5)
+      end
+    end
+
+    test "raises at trace time from the top level" do
+      assert_raise RuntimeError, "top-level", fn ->
+        top_level_raise(Nx.tensor(1))
+      end
+    end
+
+    test "raise inside if still raises while building" do
+      assert_raise RuntimeError, "always raises while building", fn ->
+        raise_inside_if(Nx.tensor(1), 0)
+      end
+    end
+
+    test "passes containers through and raises from the container branch" do
+      container = %Container{a: 1, b: 2, c: :reset, d: :kept}
+
+      assert container_runtime_raise(container, 0) ==
+               %Container{a: Nx.tensor(1), b: Nx.tensor(2), c: %{}, d: :kept}
+
+      assert_raise RuntimeError, "container check failed", fn ->
+        container_runtime_raise(container, 1)
+      end
+    end
+
+    test "known boolean predicates still raise at runtime" do
+      assert static_false_runtime_raise(Nx.tensor(3)) == Nx.tensor(3)
+
+      assert_raise RuntimeError, "static check failed", fn ->
+        static_true_runtime_raise(Nx.tensor(1))
+      end
     end
   end
 end

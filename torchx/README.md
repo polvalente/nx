@@ -18,7 +18,7 @@ Then you can add `Torchx` as dependency in your `mix.exs`:
 ```elixir
 def deps do
   [
-    {:torchx, "~> 0.9"}
+    {:torchx, "~> 1.0"}
   ]
 end
 ```
@@ -27,7 +27,7 @@ If you are using Livebook or IEx, you can instead run:
 
 ```elixir
 Mix.install([
-  {:torchx, "~> 0.9"}
+  {:torchx, "~> 1.0"}
 ])
 ```
 
@@ -54,6 +54,11 @@ Once downloaded, we will compile `Torchx` bindings. You will need `make`/`nmake`
 You can also compile LibTorch from scratch, using the official instructions,
 and configure this library to use it by pointing the `LIBTORCH_DIR` environment
 variable to the LibTorch directory.
+
+On Windows, LibTorch DLLs are normally installed under the app's
+`priv/libtorch` directory. To override the runtime DLL search path, set
+`LIBTORCH_DLL_DIR` (or `config :torchx, :libtorch_dll_dir`) before compiling;
+the path is passed into the DLL loader NIF at load time.
 
 ## Usage
 

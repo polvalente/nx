@@ -108,19 +108,26 @@ defmodule EXLA.Client do
     * `:allocated` - Currently allocated memory in bytes
     * `:peak` - Peak memory usage in bytes
     * `:per_device` - Map of device ID to allocated memory in bytes
+    * `:limit` - Map of device ID to the bytes that the allocator of the device
+      can use, for each device whose allocator reports a limit. On CUDA, this is
+      the limit of the BFC allocator, which `:memory_fraction` sets. The allocated
+      bytes count only the buffers of EXLA, and the allocator also holds the
+      temporary buffers of each computation, so the free memory is less than the
+      limit minus the allocated bytes.
 
   ## Examples
 
       client = EXLA.Client.fetch!(:host)
       EXLA.Client.get_memory_statistics(client)
-      %{allocated: 0, peak: 0, per_device: %{0 => 0}}
+      %{allocated: 0, peak: 0, per_device: %{0 => 0}, limit: %{}}
 
   """
   def get_memory_statistics(%__MODULE__{ref: ref}) do
     %{
       allocated: EXLA.NIF.get_allocated_memory(ref),
       peak: EXLA.NIF.get_peak_memory(ref),
-      per_device: EXLA.NIF.get_per_device_memory(ref)
+      per_device: EXLA.NIF.get_per_device_memory(ref),
+      limit: EXLA.NIF.get_memory_limits(ref)
     }
   end
 
@@ -157,7 +164,8 @@ defmodule EXLA.Client do
     {:reply, client, state}
   end
 
-  defp build_client(name, options) do
+  @doc false
+  def build_client(name, options) do
     platform = Keyword.get(options, :platform)
     memory_fraction = Keyword.get(options, :memory_fraction, 0.9)
     preallocate = Keyword.get(options, :preallocate, true)
@@ -185,15 +193,40 @@ defmodule EXLA.Client do
         :tpu ->
           EXLA.NIF.get_tpu_client()
 
+        :pjrt_plugin ->
+          device_type =
+            case Keyword.get(options, :device_type) do
+              nil ->
+                raise ArgumentError,
+                      "the :pjrt_plugin platform requires a :device_type, the PJRT plugin device " <>
+                        "type to register and look up (for example \"tt\")"
+
+              device_type ->
+                to_string(device_type)
+            end
+
+          plugin_path =
+            Keyword.get(options, :plugin_path) ||
+              raise ArgumentError,
+                    "the :pjrt_plugin platform requires a :plugin_path pointing at the PJRT plugin " <>
+                      "shared library (for example the tt-xla pjrt_plugin_tt.so)"
+
+          :ok = EXLA.NIF.load_pjrt_plugin(device_type, plugin_path)
+          EXLA.NIF.get_c_api_client(device_type)
+
         _ ->
-          raise ArgumentError, "unknown EXLA platform: #{inspect(platform)}"
+          raise ArgumentError,
+                "unknown EXLA platform #{inspect(platform)} for client #{inspect(name)}, " <>
+                  "supported platforms: #{inspect(platforms)}"
       end
 
     device_count = EXLA.NIF.get_device_count(ref)
     default_device_id = Keyword.get(options, :default_device_id, 0)
 
     if default_device_id not in 0..(device_count - 1) do
-      raise ArgumentError, ":default_device_id must be a number between 0 and #{device_count - 1}"
+      raise ArgumentError,
+            ":default_device_id #{default_device_id} is outside 0..#{device_count - 1} " <>
+              "for client #{inspect(name)} on #{inspect(platform || :host)}"
     end
 
     automatic_transfers = Keyword.get(options, :automatic_transfers, platform == :host)

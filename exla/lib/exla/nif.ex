@@ -10,14 +10,24 @@ defmodule EXLA.NIF do
         :ok
 
       {:error, {reason, text}} ->
-        raise """
-        Failed to load NIF library.
-        Follow the steps in the :exla README Troubleshooting section for more information.
-
-        #{inspect(reason)}
-        #{text}
-        """
+        raise load_error(path, reason, text)
     end
+  end
+
+  def load_error(path, reason, text) do
+    target = System.get_env("XLA_TARGET") || "unset"
+
+    """
+    Failed to load NIF library.
+    Follow the steps in the :exla README Troubleshooting section for more information.
+
+    path: #{path}
+    architecture: #{:erlang.system_info(:system_architecture)}
+    XLA_TARGET: #{target}
+
+    #{inspect(reason)}
+    #{text}
+    """
   end
 
   def mlir_new_thread_pool(_concurrency), do: err!()
@@ -38,6 +48,8 @@ defmodule EXLA.NIF do
         _dim_shardings
       ),
       do: err!()
+
+  def mlir_set_function_argument_aliasing(_function, _arg_index, _output_index), do: err!()
 
   def mlir_build(_function, _root), do: err!()
 
@@ -71,6 +83,7 @@ defmodule EXLA.NIF do
   def read_device_mem(_buffer, _size), do: err!()
   def get_buffer_typespec(_buffer), do: err!()
   def deallocate_device_mem(_buffer), do: err!()
+  def is_device_buffer_deleted(_buffer), do: err!()
   def transfer_to_infeed(_client, _device, _buffers, _typespecs), do: err!()
   def transfer_from_outfeed(_client, _device, _typespecs, _pid, _ref), do: err!()
   def copy_buffer_to_device(_client, _buffer, _device), do: err!()
@@ -86,11 +99,15 @@ defmodule EXLA.NIF do
   def run_io(_executable, _arguments, _device_id, _callback_server_pid), do: err!()
   def serialize_executable(_executable), do: err!()
   def deserialize_executable(_client, _string), do: err!()
+  def get_compiled_memory_stats(_executable), do: err!()
+  def get_optimized_hlo(_executable), do: err!()
+  def get_cost_analysis(_executable), do: err!()
   def start_log_sink(_sink_pid), do: err!()
   def get_allocated_memory(_client), do: err!()
   def get_peak_memory(_client), do: err!()
   def reset_peak_memory(_client), do: err!()
   def get_per_device_memory(_client), do: err!()
+  def get_memory_limits(_client), do: err!()
 
   # Elixir callback bridge
   def runtime_callback_reply(_reply_tag, _status, _result), do: err!()

@@ -8,6 +8,7 @@
 #include <tuple>
 #include <unistd.h>
 #include <unordered_map>
+#include <variant>
 
 #include "absl/log/globals.h"
 #include "absl/log/initialize.h"
@@ -26,6 +27,7 @@
 #include "stablehlo/dialect/ChloOps.h"
 #include "stablehlo/dialect/StablehloOps.h"
 #include "xla/hlo/translate/hlo_to_mhlo/hlo_utils.h"
+#include "xla/hlo/ir/hlo_module.h"
 #include "xla/pjrt/pjrt_api.h"
 #include "xla/service/platform_util.h"
 #include "xla/tsl/platform/statusor.h"
@@ -141,7 +143,7 @@ mlir_op(ErlNifEnv *env, fine::ResourcePtr<MLIRFunction> function,
         std::string op_name,
         std::vector<fine::ResourcePtr<mlir::Value>> operands,
         std::vector<std::string> result_type_strings,
-        std::vector<std::tuple<fine::Atom, std::string>> attributes_kwlist,
+        std::vector<std::tuple<std::string, std::string>> attributes_kwlist,
         std::vector<fine::ResourcePtr<mlir::Region>> regions) {
   auto result_types = std::vector<mlir::Type>{};
 
@@ -154,7 +156,7 @@ mlir_op(ErlNifEnv *env, fine::ResourcePtr<MLIRFunction> function,
 
   for (auto const &[key, value] : attributes_kwlist) {
     auto attribute_value = function->module()->ParseAttribute(value);
-    attributes.push_back(std::make_tuple(key.to_string(), attribute_value));
+    attributes.push_back(std::make_tuple(key, attribute_value));
   }
 
   return function->Op(op_name, operands, result_types, attributes, regions);
@@ -248,6 +250,20 @@ fine::Ok<> mlir_set_function_argument_attribute(
 }
 
 FINE_NIF(mlir_set_function_argument_attribute, 0);
+
+fine::Ok<> mlir_set_function_argument_aliasing(
+    ErlNifEnv *env, fine::ResourcePtr<MLIRFunction> function, int64_t arg_index,
+    int64_t output_index) {
+  auto context = function->module()->module()->getContext();
+  auto builder = mlir::Builder(context);
+  auto attr = builder.getI32IntegerAttr(static_cast<int32_t>(output_index));
+
+  function->function().setArgAttr(arg_index, "tf.aliasing_output", attr);
+
+  return fine::Ok();
+}
+
+FINE_NIF(mlir_set_function_argument_aliasing, 0);
 
 mlir::Type mlir_get_typespec(ErlNifEnv *env,
                              fine::ResourcePtr<mlir::Value> value) {
@@ -346,7 +362,7 @@ get_buffer_device_pointer(ErlNifEnv *env, fine::ResourcePtr<ExlaClient> client,
     // the old XLA-managed memory, avoiding double memory usage.
     auto shape = unwrap(buffer->buffer()->logical_on_device_shape());
     auto device = unwrap(client->client()->LookupDevice(
-        xla::PjRtGlobalDeviceId(buffer->device_id())));
+        xla::GlobalDeviceId(buffer->device_id())));
     auto memory_space = unwrap(device->default_memory_space());
 
     auto on_delete = [fd, ipc_ptr, device_size, handle_name]() {
@@ -413,7 +429,7 @@ fine::ResourcePtr<ExlaBuffer> create_buffer_from_device_pointer(
   }
 
   auto device = unwrap(
-      client->client()->LookupDevice(xla::PjRtGlobalDeviceId(device_id)));
+      client->client()->LookupDevice(xla::GlobalDeviceId(device_id)));
   auto memory_space = unwrap(device->default_memory_space());
   auto buffer = unwrap(client->client()->CreateViewOfDeviceBuffer(
       ptr, shape, memory_space, on_delete_callback));
@@ -460,6 +476,13 @@ deallocate_device_mem(ErlNifEnv *env, fine::Term buffer_term) {
 
 FINE_NIF(deallocate_device_mem, ERL_NIF_DIRTY_JOB_IO_BOUND);
 
+bool is_device_buffer_deleted(ErlNifEnv *env, fine::Term buffer_term) {
+  auto buffer = decode_exla_buffer(env, buffer_term);
+  return buffer->buffer()->IsDeleted();
+}
+
+FINE_NIF(is_device_buffer_deleted, 0);
+
 fine::Ok<> transfer_to_infeed(ErlNifEnv *env,
                               fine::ResourcePtr<ExlaClient> client,
                               int64_t device_id,
@@ -495,7 +518,7 @@ copy_buffer_to_device(ErlNifEnv *env, fine::ResourcePtr<ExlaClient> client,
   auto buffer = decode_exla_buffer(env, buffer_term);
 
   auto device = unwrap(
-      client->client()->LookupDevice(xla::PjRtGlobalDeviceId(device_id)));
+      client->client()->LookupDevice(xla::GlobalDeviceId(device_id)));
 
   return unwrap(buffer->CopyToDevice(device));
 }
@@ -576,12 +599,11 @@ FINE_NIF(get_supported_platforms, 0);
 
 // ExlaExecutable Functions
 
-ExlaExecutable::RunResult run(ErlNifEnv *env,
-                              fine::ResourcePtr<ExlaExecutable> executable,
-                              ExlaExecutable::RunArguments arguments,
-                              int64_t device_id,
-                              std::optional<ErlNifPid> callback_server_pid) {
-  auto result = unwrap(executable->Run(env, arguments, device_id));
+std::variant<ExlaExecutable::RunResult, fine::Error<fine::Atom, std::string>>
+run(ErlNifEnv *env, fine::ResourcePtr<ExlaExecutable> executable,
+    ExlaExecutable::RunArguments arguments, int64_t device_id,
+    std::optional<ErlNifPid> callback_server_pid) {
+  auto status_or = executable->Run(env, arguments, device_id);
 
   if (callback_server_pid.has_value()) {
     auto pid = callback_server_pid.value();
@@ -590,10 +612,22 @@ ExlaExecutable::RunResult run(ErlNifEnv *env,
     enif_free_env(msg_env);
   }
 
-  return result;
+  if (!status_or.ok()) {
+    auto code = absl::AsciiStrToLower(
+        absl::StatusCodeToString(status_or.status().code()));
+
+    if (code.empty()) {
+      code = "unknown";
+    }
+
+    return fine::Error(fine::Atom(code),
+                       std::string(status_or.status().message()));
+  }
+
+  return std::move(status_or.value());
 }
 
-ExlaExecutable::RunResult
+std::variant<ExlaExecutable::RunResult, fine::Error<fine::Atom, std::string>>
 run_cpu(ErlNifEnv *env, fine::ResourcePtr<ExlaExecutable> executable,
         ExlaExecutable::RunArguments arguments, int64_t device_id,
         std::optional<ErlNifPid> callback_server_pid) {
@@ -602,11 +636,10 @@ run_cpu(ErlNifEnv *env, fine::ResourcePtr<ExlaExecutable> executable,
 
 FINE_NIF(run_cpu, ERL_NIF_DIRTY_JOB_CPU_BOUND);
 
-ExlaExecutable::RunResult run_io(ErlNifEnv *env,
-                                 fine::ResourcePtr<ExlaExecutable> executable,
-                                 ExlaExecutable::RunArguments arguments,
-                                 int64_t device_id,
-                                 std::optional<ErlNifPid> callback_server_pid) {
+std::variant<ExlaExecutable::RunResult, fine::Error<fine::Atom, std::string>>
+run_io(ErlNifEnv *env, fine::ResourcePtr<ExlaExecutable> executable,
+       ExlaExecutable::RunArguments arguments, int64_t device_id,
+       std::optional<ErlNifPid> callback_server_pid) {
   return run(env, executable, arguments, device_id, callback_server_pid);
 }
 
@@ -628,6 +661,51 @@ deserialize_executable(ErlNifEnv *env, fine::ResourcePtr<ExlaClient> client,
 }
 
 FINE_NIF(deserialize_executable, 0);
+
+// Compiled executable introspection
+
+std::map<fine::Atom, int64_t>
+get_compiled_memory_stats(ErlNifEnv *env,
+                          fine::ResourcePtr<ExlaExecutable> executable) {
+  auto stats = unwrap(executable->executable()->GetCompiledMemoryStats());
+  return {{fine::Atom("generated_code_size_in_bytes"),
+           stats.generated_code_size_in_bytes},
+          {fine::Atom("argument_size_in_bytes"), stats.argument_size_in_bytes},
+          {fine::Atom("output_size_in_bytes"), stats.output_size_in_bytes},
+          {fine::Atom("alias_size_in_bytes"), stats.alias_size_in_bytes},
+          {fine::Atom("temp_size_in_bytes"), stats.temp_size_in_bytes}};
+}
+
+FINE_NIF(get_compiled_memory_stats, 0);
+
+std::string get_optimized_hlo(ErlNifEnv *env,
+                              fine::ResourcePtr<ExlaExecutable> executable) {
+  auto modules = unwrap(executable->executable()->GetHloModules());
+  std::string text;
+  for (const auto &module : modules) {
+    text += module->ToString();
+  }
+  return text;
+}
+
+FINE_NIF(get_optimized_hlo, 0);
+
+std::map<std::string, double>
+get_cost_analysis(ErlNifEnv *env,
+                  fine::ResourcePtr<ExlaExecutable> executable) {
+  auto analysis = unwrap(executable->executable()->GetCostAnalysis());
+  std::map<std::string, double> result;
+  for (const auto &[name, value] : analysis) {
+    if (auto number = std::get_if<float>(&value)) {
+      result[name] = *number;
+    } else if (auto integer = std::get_if<int64_t>(&value)) {
+      result[name] = static_cast<double>(*integer);
+    }
+  }
+  return result;
+}
+
+FINE_NIF(get_cost_analysis, 0);
 
 // Memory tracking functions
 
@@ -663,6 +741,22 @@ get_per_device_memory(ErlNifEnv *env, fine::ResourcePtr<ExlaClient> client) {
 }
 
 FINE_NIF(get_per_device_memory, 0);
+
+// The bytes that the allocator of each addressable device can use, for the
+// devices whose allocator reports a limit.
+std::map<int64_t, int64_t>
+get_memory_limits(ErlNifEnv *env, fine::ResourcePtr<ExlaClient> client) {
+  std::map<int64_t, int64_t> result;
+  for (auto device : client->client()->addressable_devices()) {
+    auto stats = device->GetAllocatorStats();
+    if (stats.ok() && stats->bytes_limit.has_value()) {
+      result[device->global_device_id().value()] = *stats->bytes_limit;
+    }
+  }
+  return result;
+}
+
+FINE_NIF(get_memory_limits, 0);
 
 int64_t callback_server_pid_size(ErlNifEnv *env) {
   (void)env;

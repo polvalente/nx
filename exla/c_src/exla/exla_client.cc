@@ -10,6 +10,7 @@
 #include "xla/pjrt/pjrt_compiler.h"
 #include "xla/pjrt/tfrt_cpu_pjrt_client.h"
 #include "xla/shape_util.h"
+#include "xla/tsl/platform/env.h"
 #include <erl_nif.h>
 #include <fine.hpp>
 #include <memory>
@@ -22,21 +23,28 @@ ExlaBuffer::ExlaBuffer(std::unique_ptr<xla::PjRtBuffer> buffer)
 ExlaBuffer::~ExlaBuffer() {
   // Theoretically this may block if a computation is running
   // but we always block the host until the computation is done.
+  TrackDeallocation();
+}
 
-  // Track memory deallocation when buffer is garbage collected
-  // (only if not already explicitly deallocated)
-  if (buffer_ && !buffer_->IsDeleted()) {
-    TrackDeallocation();
+void ExlaBuffer::TrackAllocation() {
+  if (!client_ || tracked_ || !buffer_ || buffer_->IsDeleted()) {
+    return;
+  }
+  auto size_or = GetOnDeviceSizeInBytes();
+  if (size_or.ok()) {
+    tracked_size_ = size_or.value();
+    tracked_device_id_ = device_id();
+    client_->TrackBufferAllocated(tracked_device_id_, tracked_size_);
+    tracked_ = true;
   }
 }
 
 void ExlaBuffer::TrackDeallocation() {
-  if (client_) {
-    auto size_or = GetOnDeviceSizeInBytes();
-    if (size_or.ok()) {
-      client_->TrackBufferDeallocated(device_id(), size_or.value());
-    }
+  if (!client_ || !tracked_) {
+    return;
   }
+  client_->TrackBufferDeallocated(tracked_device_id_, tracked_size_);
+  tracked_ = false;
 }
 
 void CopyLiteralToBinary(xla::Literal *literal, ErlNifBinary *binary,
@@ -65,29 +73,26 @@ tsl::StatusOr<ERL_NIF_TERM> ExlaBuffer::ToBinary(ErlNifEnv *env,
 }
 
 void ExlaBuffer::ReplaceBuffer(std::unique_ptr<xla::PjRtBuffer> new_buffer) {
-  if (buffer_ && !buffer_->IsDeleted()) {
+  if (buffer_) {
     TrackDeallocation();
-    buffer_->Delete();
-  }
-  buffer_ = std::move(new_buffer);
-  if (client_ && buffer_) {
-    auto size_or = GetOnDeviceSizeInBytes();
-    if (size_or.ok()) {
-      client_->TrackBufferAllocated(device_id(), size_or.value());
+    if (!buffer_->IsDeleted()) {
+      buffer_->Delete();
     }
   }
+  buffer_ = std::move(new_buffer);
+  TrackAllocation();
 }
 
 tsl::Status ExlaBuffer::Deallocate() {
-  if (buffer_->IsDeleted()) {
+  bool already_deleted = buffer_->IsDeleted();
+  // Untrack even when XLA already deleted the buffer (donation).
+  TrackDeallocation();
+  if (already_deleted) {
     return xla::FailedPrecondition(
         "Attempt to deallocate already deallocated buffer.");
-  } else {
-    // Track memory before marking as deleted
-    TrackDeallocation();
-    buffer_->Delete();
-    return tsl::OkStatus();
   }
+  buffer_->Delete();
+  return tsl::OkStatus();
 }
 
 tsl::StatusOr<fine::ResourcePtr<ExlaBuffer>>
@@ -97,14 +102,8 @@ ExlaBuffer::CopyToDevice(xla::PjRtDevice *dst_device) {
                         buffer_->CopyToMemorySpace(memory_space));
   auto new_buffer = fine::make_resource<ExlaBuffer>(std::move(buf));
 
-  // Copy client tracking
   new_buffer->SetClient(client_);
-  if (client_) {
-    auto size_or = new_buffer->GetOnDeviceSizeInBytes();
-    if (size_or.ok()) {
-      client_->TrackBufferAllocated(new_buffer->device_id(), size_or.value());
-    }
-  }
+  new_buffer->TrackAllocation();
 
   return new_buffer;
 }
@@ -137,7 +136,7 @@ PjRtBufferFromBinary(xla::PjRtClient *client, ERL_NIF_TERM source_term,
 
   EXLA_ASSIGN_OR_RETURN(
       xla::PjRtDevice * device,
-      client->LookupDevice(xla::PjRtGlobalDeviceId(device_id)));
+      client->LookupDevice(xla::GlobalDeviceId(device_id)));
   EXLA_ASSIGN_OR_RETURN(auto memory_space, device->default_memory_space());
   // Passing std::nullopt should work, but it fails for subbyte types,
   // so we build the default strides. See
@@ -218,7 +217,7 @@ tsl::StatusOr<std::vector<std::vector<xla::PjRtBuffer *>>> UnpackRunArguments(
   return arg_buffers;
 }
 
-ExlaExecutable::RunResult
+tsl::StatusOr<ExlaExecutable::RunResult>
 UnpackResult(ErlNifEnv *env,
              std::vector<std::vector<std::unique_ptr<xla::PjRtBuffer>>> result,
              xla::DeviceAssignment device_assignment, int device_id,
@@ -241,15 +240,17 @@ UnpackResult(ErlNifEnv *env,
     }
 
     for (auto &pjrt_buf : result.at(i)) {
-      pjrt_buf->GetReadyFuture().Await();
+      // On CUDA, an error of the execution, such as out of memory, is the
+      // status of the result buffers
+      auto status = pjrt_buf->GetReadyFuture().Await();
+      if (!status.ok()) {
+        return status;
+      }
+
       auto result = fine::make_resource<ExlaBuffer>(std::move(pjrt_buf));
 
-      // Track memory allocation
       result->SetClient(client);
-      auto size_or = result->GetOnDeviceSizeInBytes();
-      if (size_or.ok()) {
-        client->TrackBufferAllocated(result->device_id(), size_or.value());
-      }
+      result->TrackAllocation();
 
       replica_results.push_back(result);
     }
@@ -345,7 +346,7 @@ ExlaExecutable::Run(ErlNifEnv *env, ExlaExecutable::RunArguments arguments,
     // guaranteed this executable only has 1 replica
     EXLA_ASSIGN_OR_RETURN(
         xla::PjRtDevice * device,
-        client_->client()->LookupDevice(xla::PjRtGlobalDeviceId(device_id)));
+        client_->client()->LookupDevice(xla::GlobalDeviceId(device_id)));
     // because this is a portable executable, it only has 1 replica and so we
     // only need to get the arguments at the first position of the input buffers
     std::vector<xla::PjRtBuffer *> portable_args = input_buffers.at(0);
@@ -378,15 +379,27 @@ ExlaExecutable::Run(ErlNifEnv *env, ExlaExecutable::RunArguments arguments,
         num_partitions);
   }
 
+  // Donation: PjRt deletes donated input buffers during Execute. Untrack them
+  // now so memory stats drop before the Elixir-side resource is GC'd.
+  for (const auto &replica_arguments : arguments) {
+    for (const auto &argument : replica_arguments) {
+      if (auto value =
+              std::get_if<fine::ResourcePtr<ExlaBuffer>>(&argument)) {
+        auto &buffer = *value;
+        if (buffer->buffer()->IsDeleted()) {
+          buffer->TrackDeallocation();
+        }
+      }
+    }
+  }
+
   // we need to unpack the results into Erlang terms, the result is a vector
   // of vectors of unique ptrs to pjrt buffers, where the size of the output
   // equals the number of replicas and each individual replica is a vector of
   // buffers, the inner buffer represents a flattened output because we told
   // PjRt we would always return a tuple from the computation
-  auto ret = UnpackResult(env, std::move(per_replica_results),
-                          device_assignment, device_id, client_);
-
-  return ret;
+  return UnpackResult(env, std::move(per_replica_results), device_assignment,
+                      device_id, client_);
 }
 
 ExlaClient::ExlaClient(std::shared_ptr<xla::PjRtClient> client)
@@ -399,12 +412,8 @@ ExlaClient::BufferFromBinary(ERL_NIF_TERM source_term, xla::Shape &shape,
                                                           shape, device_id));
   auto exla_buffer = fine::make_resource<ExlaBuffer>(std::move(buffer));
 
-  // Track memory allocation
   exla_buffer->SetClient(this);
-  auto size_or = exla_buffer->GetOnDeviceSizeInBytes();
-  if (size_or.ok()) {
-    TrackBufferAllocated(device_id, size_or.value());
-  }
+  exla_buffer->TrackAllocation();
 
   return exla_buffer;
 }
@@ -437,6 +446,9 @@ ExlaClient::DeserializeExecutable(std::string deserialized_executable) {
       std::move(executable), std::move(fingerprint), this);
 }
 
+// The stack size of the thread that compiles, see ExlaClient::Compile.
+constexpr size_t kCompileStackSize = 64 * 1024 * 1024;
+
 tsl::StatusOr<fine::ResourcePtr<ExlaExecutable>> ExlaClient::Compile(
     mlir::ModuleOp module, std::vector<xla::Shape> argument_layouts,
     xla::ExecutableBuildOptions &options, bool compile_portable_executable) {
@@ -455,9 +467,21 @@ tsl::StatusOr<fine::ResourcePtr<ExlaExecutable>> ExlaClient::Compile(
   compile_opts.executable_build_options = options;
   compile_opts.compile_portable_executable = compile_portable_executable;
 
-  EXLA_ASSIGN_OR_RETURN(
-      std::unique_ptr<xla::PjRtLoadedExecutable> executable,
-      client_->CompileAndLoad(module, std::move(compile_opts)));
+  // XLA compiles on the calling thread. A NIF runs on a dirty scheduler of the BEAM, which
+  // has a small stack (40 kilowords by default), and the cuDNN compiler pass of XLA needs
+  // more. So the compile runs on a thread with a large stack, and this thread waits for it.
+  absl::StatusOr<std::unique_ptr<xla::PjRtLoadedExecutable>> compiled;
+  {
+    tsl::ThreadOptions thread_options;
+    thread_options.stack_size = kCompileStackSize;
+    std::unique_ptr<tsl::Thread> thread(tsl::Env::Default()->StartThread(
+        thread_options, "exla_compile", [&] {
+          compiled = client_->CompileAndLoad(xla::MaybeOwningMlirModule(module),
+                                             std::move(compile_opts));
+        }));
+  }
+  EXLA_ASSIGN_OR_RETURN(std::unique_ptr<xla::PjRtLoadedExecutable> executable,
+                        std::move(compiled));
   EXLA_ASSIGN_OR_RETURN(absl::optional<std::string> fingerprint,
                         ExecutableFingerprint(executable));
 
@@ -507,7 +531,7 @@ tsl::Status ExlaClient::TransferToInfeed(ErlNifEnv *env,
 
   EXLA_ASSIGN_OR_RETURN(
       xla::PjRtDevice * device,
-      client_->LookupDevice(xla::PjRtGlobalDeviceId(device_id)));
+      client_->LookupDevice(xla::GlobalDeviceId(device_id)));
 
   tsl::Status status = device->TransferToInfeed(literal);
 
@@ -519,7 +543,7 @@ tsl::StatusOr<ERL_NIF_TERM> ExlaClient::TransferFromOutfeed(ErlNifEnv *env,
                                                             xla::Shape &shape) {
   EXLA_ASSIGN_OR_RETURN(
       xla::PjRtDevice * device,
-      client_->LookupDevice(xla::PjRtGlobalDeviceId(device_id)));
+      client_->LookupDevice(xla::GlobalDeviceId(device_id)));
 
   auto literal = std::make_shared<xla::Literal>(shape);
 

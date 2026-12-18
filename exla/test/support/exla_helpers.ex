@@ -90,7 +90,26 @@ defmodule EXLAHelpers do
   """
   def run_one(args, opts \\ [], output \\ nil, fun) do
     exec = compile(Enum.map(args, & &1.typespec), opts, output, fun)
-    [result] = EXLA.Executable.run(exec, [args], opts)
-    result
+
+    case EXLA.Executable.run(exec, [args], opts) do
+      {:ok, [result]} ->
+        result
+
+      {:error, :resource_exhausted, message} ->
+        raise EXLA.OutOfMemoryError.build(exec.client, exec.device_id, message)
+
+      {:error, _code, message} ->
+        raise RuntimeError, message: message
+    end
+  end
+
+  @doc """
+  Runs a dot of `a` and `b` on the CUDA client and gives the result on the host.
+
+  `EXLA.CompileStackTest` calls it on a peer node.
+  """
+  def dot_on_cuda(a, b) do
+    EXLA.jit_apply(&Nx.dot/2, [a, b], client: :cuda)
+    |> Nx.backend_copy(Nx.BinaryBackend)
   end
 end
