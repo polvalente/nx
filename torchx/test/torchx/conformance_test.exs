@@ -16,8 +16,36 @@ defmodule Torchx.ConformanceTest do
   overrides =
     case default_device do
       :cpu ->
-        [
+        overrides = [
           {{{Nx, :standard_deviation, 2}, "inexact results"}, [ulps: 1]},
+          {{{Nx, :asin, 1}, "Nx.asin(Nx.tensor([0.1, 0.5, 0.9], names: [:x], type: :f64))"},
+           [ulps: 1]},
+          {{{Nx, :atan, 1}, "Nx.atan(Nx.tensor([0.1, 0.5, 0.9], names: [:x], type: :f64))"},
+           [ulps: 1]},
+          {{{Nx, :atanh, 1}, "Nx.atanh(Nx.tensor([0.1, 0.5, 0.9], names: [:x], type: :f64))"},
+           [ulps: 1]},
+          {{{Nx, :atanh, 1}, "Nx.atanh(Nx.tensor(0.1, type: :f64))"}, [ulps: 1]},
+          {{{Nx, :erf, 1}, "Nx.erf(Nx.tensor([1, 2, 3], names: [:x], type: :f64))"}, [ulps: 1]},
+          {{{Nx, :erf, 1}, "Nx.erf(Nx.tensor(1, type: :f64))"}, [ulps: 1]},
+          {{{Nx, :erfc, 1}, "Nx.erfc(Nx.tensor([1, 2, 3], names: [:x], type: :f64))"}, [ulps: 1]},
+          {{{Nx, :erfc, 1}, "Nx.erfc(Nx.tensor(1, type: :f64))"}, [ulps: 1]},
+          {{{Nx, :sinh, 1}, "Nx.sinh(Nx.tensor([1, 2, 3], names: [:x], type: :f64))"}, [ulps: 1]},
+          {{{Nx, :tan, 1}, "Nx.tan(Nx.tensor([1, 2, 3], names: [:x], type: :f64))"}, [ulps: 1]},
+          {{{Nx, :tan, 1}, "Nx.tan(Nx.tensor(1, type: :f64))"}, [ulps: 1]},
+          {{{Nx, :acos, 1}, "complex scalar"}, [ulps: 1]},
+          {{{Nx, :exp, 1}, "complex scalar"}, [ulps: 1]},
+          {{{Nx, :acosh, 1}, "named tensor"}, [ulps: 1]},
+          {{{Nx, :sigmoid, 1}, "complex scalar"}, [ulps: 1]},
+          {{{Nx, :cos, 1}, "complex scalar"}, [ulps: 1]},
+          {{{Nx, :tan, 1}, "complex scalar"}, [ulps: 1]},
+          {{{Nx, :cosh, 1}, "complex scalar"}, [ulps: 1]},
+          {{{Nx, :sinh, 1}, "complex scalar"}, [ulps: 1]},
+          {{{Nx, :tanh, 1}, "complex scalar"}, [ulps: 1]},
+          {{{Nx, :asin, 1}, "complex scalar"}, [ulps: 2]},
+          {{{Nx, :atanh, 1}, "complex scalar"}, [ulps: 1]},
+          {{{Nx, :sqrt, 1}, "complex scalar"}, [ulps: 1]},
+          {{{Nx, :rsqrt, 1}, "complex scalar"}, [ulps: 1]},
+          {{{Nx, :cbrt, 1}, "complex scalar"}, [ulps: 1]},
           {{{Nx, :atan2, 2}, "broadcasts a scalar over named axes"}, [ulps: 1]},
           {{{Nx, :acosh, 1}, "complex values"}, [ulps: 1]},
           {{{Nx, :variance, 2}, "promotes integers to floats"}, [ulps: 1]},
@@ -29,11 +57,42 @@ defmodule Torchx.ConformanceTest do
           {{{Nx, :covariance, 1}, "calculates the covariance of a tensor"}, [ulps: 1]},
           {{{Nx, :covariance, 1}, "uses optional ddof"}, [ulps: 2]},
           {{{Nx, :covariance, 1}, "with tensor batch"}, [ulps: 1]},
-          {{{Nx, :standard_deviation, 1}, "uses optional axes"}, [ulps: 2]}
+          {{{Nx, :standard_deviation, 1}, "uses optional axes"}, [ulps: 2]},
+          {{{Nx, :exp, 1}, "vectorized input"}, [ulps: 1]},
+          {{{Nx, :expm1, 1}, "double precision"}, [ulps: 1]},
+          {{{Nx, :expm1, 1}, "near zero or one"}, [ulps: 1]},
+          {{{Nx, :log1p, 1}, "double precision"}, [ulps: 1]},
+          {{{Nx, :log1p, 1}, "near zero or one"}, [ulps: 1]},
+          {{{Nx, :sqrt, 1}, "near zero or one"}, [ulps: 1]}
         ]
+
+        if match?({:win32, _}, :os.type()) do
+          [
+            {{{Nx, :exp, 1}, "complex values"}, [ulps: 1]},
+            {{{Nx, :log, 1}, "complex values"}, [ulps: 1]}
+            | overrides
+          ]
+        else
+          overrides
+        end
 
       :mps ->
         [
+          {{{Nx, :fft, 2}, "Nx.fft(tensor, axis: -1)"}, [ulps: 1]},
+          {{{Nx, :rfft, 2}, "Nx.rfft(Nx.tensor([1.0, 1.0, 1.0, 0.0, 1.0, 1.0]))"}, [ulps: 1]},
+          {{{Nx, :fft, 2}, "Nx.fft(Nx.tensor([1, 1, 1, 0, 1, 1]))"}, [ulps: 1]},
+          {{{Nx, :sigmoid, 1}, "complex scalar"}, [ulps: 1]},
+          {{{Nx, :cos, 1}, "complex scalar"}, [ulps: 1]},
+          {{{Nx, :tan, 1}, "complex scalar"}, [ulps: 1]},
+          {{{Nx, :sinh, 1}, "complex scalar"}, [ulps: 1]},
+          {{{Nx, :tanh, 1}, "complex scalar"}, [ulps: 1]},
+          {{{Nx, :acos, 1}, "complex scalar"}, [ulps: 1]},
+          {{{Nx, :asin, 1}, "complex scalar"}, [ulps: 1]},
+          {{{Nx, :atan, 1}, "complex scalar"}, [ulps: 1]},
+          {{{Nx, :acosh, 1}, "complex scalar"}, [ulps: 1]},
+          {{{Nx, :asinh, 1}, "complex scalar"}, [ulps: 1]},
+          {{{Nx, :sqrt, 1}, "complex scalar"}, [ulps: 1]},
+          {{{Nx, :cbrt, 1}, "complex scalar"}, [ulps: 1]},
           {{{Nx, :acosh, 1}, "real values"}, [ulps: 1]},
           {{{Nx, :acosh, 1}, "vectorized input"}, [ulps: 1]},
           {{{Nx, :variance, 2}, "promotes integers to floats"}, [ulps: 1]},
@@ -48,7 +107,11 @@ defmodule Torchx.ConformanceTest do
           {{{Nx, :logsumexp, 2}, "each axis of a named tensor"}, [ulps: 1]},
           {{{Nx, :covariance, 1}, "calculates the covariance of a tensor"}, [ulps: 1]},
           {{{Nx, :covariance, 1}, "uses optional ddof"}, [ulps: 2]},
-          {{{Nx, :covariance, 1}, "with tensor batch"}, [ulps: 4]}
+          {{{Nx, :covariance, 1}, "with tensor batch"}, [ulps: 1]},
+          {{Nx, :exp, 1}, [ulps: 1]},
+          {{Nx, :expm1, 1}, [ulps: 1]},
+          {{{Nx, :log, 1}, "promotes integers to floats"}, [ulps: 1]},
+          {{{Nx, :log1p, 1}, "vectorized input"}, [ulps: 1]}
         ]
 
       _ ->
@@ -59,6 +122,28 @@ defmodule Torchx.ConformanceTest do
     backend: {Torchx.Backend, device: default_device},
     overrides: overrides,
     exclude: [
+      {{{Nx, :as_type, 2}, "Nx.as_type(non_finite, :s32)"},
+       "Torchx converts non-finite floats to integers differently on x86"},
+      {{{Nx, :as_type, 2}, "Nx.as_type(non_finite, :u8)"},
+       "Torchx converts non-finite floats to integers differently on x86"},
+      {{{Nx, :ifft, 2},
+        "Nx.ifft(Nx.tensor([[1, 1, 0, 0, 2, 3], [1, 0, 0, 0, 2, 3]]), length: 4)"},
+       "Torchx ifft with :length returns the conjugate"},
+      {{{Nx, :ifft, 2}, "Nx.ifft(Nx.tensor([1, 1, 0]), length: :power_of_two)"},
+       "Torchx ifft with :length returns the conjugate"},
+      {{{Nx, :ifft, 2}, "Nx.ifft(Nx.tensor([1, 1, 0, 0, 2, 3]), length: 4)"},
+       "Torchx ifft with :length returns the conjugate"},
+      {{{Nx, :ifft, 2}, "Nx.ifft(tensor, length: 4)"},
+       "Torchx ifft with :length returns the conjugate"},
+      {{{Nx, :ifft, 2}, "Nx.ifft(Nx.tensor([1, 1]), length: 4)"},
+       "Torchx ifft with :length returns the conjugate"},
+      {{{Nx, :fft, 2}, "Bluestein clause"},
+       "float32 noise in the zero entries exceeds the 1.0e-9 tolerance"},
+      {{{Nx, :as_type, 2}, "keeps only real part when downcasting complex to real"},
+       "Torchx copies u32 results incorrectly"},
+      {{{Nx, :abs, 1}, "changes nothing for unsigned types"},
+       "Torchx copies u32 results incorrectly"},
+      {{{Nx, :sign, 1}, "returns NaN for NaN"}, "Torchx sign returns 0 for NaN"},
       {{{Nx, :product, 1}, "does not overflow"}, "Torchx copies u32 results incorrectly"},
       {{{Nx, :product, 1}, "computes the product across types"},
        "Torchx copies u32 results incorrectly"},
@@ -68,7 +153,9 @@ defmodule Torchx.ConformanceTest do
       {{{Nx, :argmax, 2}, "works with non finites"}, "Torchx argmax ignores NaN"},
       {{Nx, :population_count, 1}, "Torchx does not support population_count"},
       {{Nx, :reduce, 4}, "Torchx does not support custom reductions"},
-      {{{Nx, :sum, 2}, "widens unsigned integers"}, "Torchx copies u32 sums incorrectly"}
+      {{{Nx, :sum, 2}, "widens unsigned integers"}, "Torchx copies u32 sums incorrectly"},
+      {{{Nx, :expm1, 1}, :complex}, "Torchx does not support complex values for expm1"},
+      {{{Nx, :log1p, 1}, :complex}, "Torchx does not support complex values for log1p"}
       | device_excludes
     ]
 end

@@ -1769,22 +1769,6 @@ defmodule NxTest do
     end
   end
 
-  describe "abs/1" do
-    test "changes nothing for unsigned types" do
-      t = Nx.tensor(10, type: {:u, 8})
-      assert Nx.abs(t) == t
-
-      t = Nx.tensor(10, type: {:u, 16})
-      assert Nx.abs(t) == t
-
-      t = Nx.tensor(10, type: {:u, 32})
-      assert Nx.abs(t) == t
-
-      t = Nx.tensor(10, type: {:u, 64})
-      assert Nx.abs(t) == t
-    end
-  end
-
   describe "argmin/2" do
     test "raises for invalid :tie_break option" do
       assert_raise(
@@ -2371,32 +2355,6 @@ defmodule NxTest do
   end
 
   describe "concatenate/2" do
-    test "middle axis" do
-      t1 = Nx.iota({2, 2, 2})
-      t2 = Nx.add(t1, 10)
-      t3 = Nx.add(t1, 20)
-
-      assert Nx.concatenate([t1, t2, t3], axis: 1) ==
-               Nx.tensor([
-                 [
-                   [0, 1],
-                   [2, 3],
-                   [10, 11],
-                   [12, 13],
-                   [20, 21],
-                   [22, 23]
-                 ],
-                 [
-                   [4, 5],
-                   [6, 7],
-                   [14, 15],
-                   [16, 17],
-                   [24, 25],
-                   [26, 27]
-                 ]
-               ])
-    end
-
     test "raises for an empty list of tensors" do
       assert_raise(ArgumentError, "no tensors were given to concatenate", fn ->
         Nx.concatenate([])
@@ -3104,22 +3062,6 @@ defmodule NxTest do
   end
 
   describe "sigils" do
-    test "evaluates to tensor" do
-      import Nx
-
-      assert ~MAT[-1 2 3 4] == Nx.tensor([[-1, 2, 3, 4]])
-
-      assert ~MAT[1
-                2
-                3
-                4] == Nx.tensor([[1], [2], [3], [4]])
-
-      assert ~MAT[1.0 2  3
-                11  12 13] == Nx.tensor([[1.0, 2, 3], [11, 12, 13]])
-
-      assert ~VEC[4 3 2 1] == Nx.tensor([4, 3, 2, 1])
-    end
-
     test "raises when vector has more than one dimension" do
       assert_raise(
         ArgumentError,
@@ -3210,29 +3152,6 @@ defmodule NxTest do
 
       t = Nx.complex(@t64, @t32)
       assert Nx.type(t) == {:c, 128}
-    end
-  end
-
-  describe "as_type/2" do
-    test "preserves the imaginary part when casting between :c68 and :c128" do
-      t64 = Nx.tensor(Complex.new(1, 2), type: :c64)
-      t128 = Nx.tensor(Complex.new(1, 2), type: :c128)
-
-      assert Nx.as_type(t128, :c64) == t64
-      assert Nx.as_type(t64, :c128) == t128
-    end
-
-    test "keeps only real part when downcasting complex to real" do
-      z = Complex.new(1, 2)
-      t64 = Nx.tensor(z, type: :c64)
-
-      for type <- [f: 32, f: 64] do
-        assert Nx.as_type(t64, type) == Nx.tensor(z.re, type: type)
-      end
-
-      for type <- [s: 64, s: 32, s: 16, s: 8, u: 64, u: 32, u: 16, u: 8] do
-        assert Nx.as_type(t64, type) == Nx.tensor(trunc(z.re), type: type)
-      end
     end
   end
 
@@ -3516,27 +3435,6 @@ defmodule NxTest do
   end
 
   describe "fft/ifft" do
-    test "Bluestein clause" do
-      # we need a tensor which isn't a power of 2 and is > than 1024 to actually
-      # validate the bluestein implementation. No doctests check for it.
-      x = Nx.tile(~VEC[1 1 1 0 0 0], [400])
-      x_fft = Nx.fft(x)
-
-      # From numpy we expect the following indices to be the only non-zero values in the tensor
-      non_zero_idx = Nx.tensor([0, 400, 1200, 2000])
-      assert Nx.take(x_fft, non_zero_idx) == ~VEC[1200 400-692.820323i 400 400+692.820323i]
-
-      zeros_check = Nx.indexed_put(x_fft, Nx.new_axis(non_zero_idx, 1), ~VEC[0 0 0 0])
-      zeros = Nx.broadcast(0, x_fft)
-      assert_all_close(Nx.real(zeros_check), zeros, atol: 1.0e-9)
-      assert_all_close(Nx.imag(zeros_check), zeros, atol: 1.0e-9)
-
-      # Because we implement ifft in terms of fft, we'll use the same tensor as validation
-      x_ifft = Nx.ifft(x_fft)
-      assert_all_close(x, Nx.real(x_ifft), atol: 1.0e-8)
-      assert_all_close(zeros, Nx.imag(x_ifft), atol: 1.0e-8)
-    end
-
     test "restores axis order for 3D and 4D tensors along any axis" do
       x3 = Nx.iota({2, 3, 4}, type: :f32)
 
