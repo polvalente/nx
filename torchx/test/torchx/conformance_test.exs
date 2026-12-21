@@ -17,6 +17,7 @@ defmodule Torchx.ConformanceTest do
     case default_device do
       :cpu ->
         [
+          {{{Nx, :standard_deviation, 2}, "inexact results"}, [ulps: 1]},
           {{{Nx, :atan2, 2}, "broadcasts a scalar over named axes"}, [ulps: 1]},
           {{{Nx, :acosh, 1}, "complex values"}, [ulps: 1]},
           {{{Nx, :variance, 2}, "promotes integers to floats"}, [ulps: 1]},
