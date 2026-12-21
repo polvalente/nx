@@ -8,6 +8,7 @@ defmodule Nx.TestingTest do
       assert_all_close: 3,
       assert_equal: 2,
       conformance: 1,
+      conformance_backend: 1,
       conformance_exclude: 1,
       __conformance__: 1
     ]
@@ -617,6 +618,35 @@ defmodule Nx.TestingTest do
     end
   end
 
+  describe "conformance_backend/1" do
+    setup do
+      key = {Nx.Testing, :conformance_backend}
+      previous = :persistent_term.get(key, :none)
+
+      on_exit(fn ->
+        case previous do
+          :none -> :persistent_term.erase(key)
+          backend -> :persistent_term.put(key, backend)
+        end
+      end)
+    end
+
+    defmodule Backend do
+      def init(options), do: options
+    end
+
+    test "sets the default backend of the conformance test process" do
+      :persistent_term.erase({Nx.Testing, :conformance_backend})
+      assert Nx.default_backend() == {Nx.BinaryBackend, []}
+      __conformance__(%{describe: "Nx.acosh/1", test: :"test Nx.acosh/1 near one"})
+      assert Nx.default_backend() == {Nx.BinaryBackend, []}
+
+      conformance_backend({Backend, key: :value})
+      __conformance__(%{describe: "Nx.acosh/1", test: :"test Nx.acosh/1 near one"})
+      assert Nx.default_backend() == {Backend, key: :value}
+    end
+  end
+
   describe "conformance setup" do
     setup do
       key = {Nx.Testing, :conformance}
@@ -642,6 +672,8 @@ defmodule Nx.TestingTest do
 
     test "default tolerance", %{conformance: opts} do
       assert opts == []
+      assert_all_close(1.0, 1.0, opts)
+      assert_raise ExUnit.AssertionError, fn -> assert_all_close(1.0, 1.0001, opts) end
     end
   end
 

@@ -24,15 +24,20 @@ defmodule Nx.Testing do
 
   Mix requires a `test_helper.exs` in each test path and loads them in
   order. The project's own `test/test_helper.exs` runs first, so it must
-  start ExUnit and set the default backend. The `test_helper.exs` in
-  `conformance` is empty.
+  start ExUnit and set the default backend, either for all tests with
+  `Nx.global_default_backend/1` or for the conformance tests only with
+  `conformance_backend/1`. The `test_helper.exs` in `conformance` only
+  holds a comment.
 
   Each conformance test lives in a `describe` named after the function it
   tests, and is tagged with what it needs, such as `:f64`, `:c128`,
   `:vectorized` or `:jit`. A backend excludes whole groups of tests with
   the `:exclude` option of `ExUnit.start/1`. A test gets the options set
   for it by `conformance/1` in the `:conformance` entry of its context,
-  and passes them to `assert_all_close/3`:
+  and passes them to `assert_all_close/3`. Without options, floats compare
+  with `ulps: 0`. A test of a compiled function calls `Nx.Defn.jit/1`
+  without options, so the backend sets its compiler for all tests with
+  `Nx.Defn.global_default_options/1`:
 
       import Nx.Testing, only: [assert_all_close: 3, __conformance__: 1]
 
@@ -62,7 +67,8 @@ defmodule Nx.Testing do
 
       ExUnit.start(exclude: [:c128] ++ excluded)
 
-      Nx.default_backend(MyBackend)
+      Nx.Testing.conformance_backend(MyBackend)
+      Nx.Defn.global_default_options(compiler: MyCompiler)
   """
 
   import ExUnit.Assertions
@@ -674,7 +680,10 @@ defmodule Nx.Testing do
       ])
 
   A conformance test module reads the options with `setup :__conformance__`.
-  That function puts them in the test context as `:conformance`.
+  That function puts them in the test context as `:conformance`. It also
+  sets the default tolerance of `assert_all_close/3` to `ulps: 0` for the
+  test, so a test without a triplet compares floats exactly. Options in a
+  triplet replace that default.
 
   To skip a test, see `conformance_exclude/1`. Write the reason as a comment
   next to the entry, since ExUnit prints none for excluded tests.
@@ -700,10 +709,30 @@ defmodule Nx.Testing do
             "got: #{inspect(entry)}"
   end
 
+  @doc """
+  Sets the default backend of the conformance tests.
+
+  Each conformance test sets `backend` as the default backend of its own
+  process, through `setup :__conformance__`. Other tests keep their default
+  backend. Use it when a backend cannot be the global default of all tests
+  of its project, which is what `Nx.global_default_backend/1` would do.
+  `backend` is a module or a `{module, options}` tuple.
+  """
+  def conformance_backend(backend) do
+    :persistent_term.put({__MODULE__, :conformance_backend}, backend)
+  end
+
   @doc false
   def __conformance__(%{describe: describe, test: test}) do
     name = String.replace_prefix(Atom.to_string(test), "test #{describe} ", "")
     config = :persistent_term.get({__MODULE__, :conformance}, %{})
+
+    case :persistent_term.get({__MODULE__, :conformance_backend}, nil) do
+      nil -> :ok
+      backend -> Nx.default_backend(backend)
+    end
+
+    Process.put({__MODULE__, :default_tolerance}, ulps: 0)
     [conformance: config |> Map.get(describe, %{}) |> Map.get(name, [])]
   end
 
