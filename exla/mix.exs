@@ -66,12 +66,13 @@ defmodule EXLA.MixProject do
   end
 
   defp elixirc_paths(:test), do: ~w(lib test/support)
+
   defp elixirc_paths(_), do: ~w(lib)
 
   defp deps do
     [
-      # {:nx, path: "../nx"},
-      {:nx, "~> 1.1"},
+      {:nx, path: "../nx"},
+      # {:nx, "~> 1.1"},
       {:telemetry, "~> 0.4.0 or ~> 1.0"},
       {:xla, "~> 0.12.0", runtime: false},
       {:fine, "~> 0.2.0", runtime: false},
